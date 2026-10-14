@@ -2952,6 +2952,9 @@
       const [aiGenTargetExamOnly, setAiGenTargetExamOnly] = useState(false);
       const [editingQuestionId, setEditingQuestionId] = useState(null);
       const [editDraft, setEditDraft] = useState(null);
+      const [aiGenApiKey, setAiGenApiKey] = useState(() => localStorage.getItem('credgen_ai_api_key') || '');
+      const [showAiKeySettings, setShowAiKeySettings] = useState(false);
+      const [aiGenError, setAiGenError] = useState('');
 
       // Auth Flow State: 'login' | 'reg_step1' | 'reg_step2_email' | 'reg_step3_phone' | 'forgot_step1' | 'forgot_step2' | 'forgot_step3' | 'forgot_success'
       const [authFlowStep, setAuthFlowStep] = useState('login');
@@ -4821,9 +4824,10 @@
         }, 600);
       };
 
-      // Autonomous AI Assessment Item Generator (Universal Topic Support + MCQ & Short Answer Subjective)
+      // Autonomous Real AI Assessment Item Generator (Google Gemini / OpenAI Live LLMs)
       const handleGenerateAiQuestions = async (overrideCourseId, overrideTopic) => {
         setAiGenLoading(true);
+        setAiGenError('');
         const isCustom = aiGenCourseMode === 'custom';
         const cId = overrideCourseId || (isCustom ? (aiGenCustomCode.trim() || 'CUSTOM') : (aiGenCourseId || 'CS-308'));
         const cName = isCustom
@@ -4846,7 +4850,8 @@
               topic: tTopic,
               difficulty: aiGenDifficulty,
               count: aiGenCount,
-              type: isSub ? 'Subjective' : 'MCQ'
+              type: isSub ? 'Subjective' : 'MCQ',
+              apiKey: (aiGenApiKey || '').trim()
             })
           });
           const data = await resp.json();
@@ -4854,85 +4859,26 @@
             setAiGenResults(data.questions);
             setAiGenSelectedIds(data.questions.map(q => q.id));
             setAiGenLoading(false);
+            setAiGenError('');
             setEditingQuestionId(null);
             setEditDraft(null);
-            triggerToast('AI Items Ready', `Synthesized ${data.questions.length} ${isSub ? 'Subjective (5M)' : 'MCQ'} items for ${cId} (${data.engine || 'AI Engine'}).`);
+            triggerToast('AI Items Ready', `Generated ${data.questions.length} genuine ${isSub ? 'Subjective (5M)' : 'MCQ'} questions for "${tTopic}" (${data.engine || 'Live AI'}).`);
+            return;
+          } else {
+            const errMsg = (data && data.message) || 'AI Question Generation failed. Please configure an active AI provider key.';
+            setAiGenLoading(false);
+            setAiGenError(errMsg);
+            triggerToast('AI Generation Failed', errMsg, 'error');
             return;
           }
         } catch (err) {
-          console.warn('Backend question generator fallback:', err);
-        }
-
-        // Resilient Curricular Universal Synthesizer (Local fallback for any topic)
-        setTimeout(() => {
-          let fallbackPool = [];
-          const marksVal = isSub ? 5.0 : (aiGenDifficulty === 'Easy' ? 2.0 : aiGenDifficulty === 'Medium' ? 4.0 : 5.0);
-          const negVal = isSub ? 0.0 : (aiGenDifficulty === 'Easy' ? 0.5 : 1.0);
-          for (let i = 1; i <= aiGenCount; i++) {
-            const qid = 'ai_gen_' + Date.now() + '_' + i;
-            if (isSub) {
-              fallbackPool.push({
-                id: qid,
-                courseId: cId,
-                courseName: cName,
-                unit: `Unit ${i}: ${tTopic}`,
-                topic: tTopic,
-                type: 'Subjective',
-                difficulty: aiGenDifficulty,
-                marks: 5.0,
-                negativeMarks: 0.0,
-                bloomsLevel: aiGenDifficulty === 'Easy' ? 'Knowledge' : aiGenDifficulty === 'Medium' ? 'Application' : 'Analysis',
-                questionText: i === 1
-                  ? `Explain the fundamental operational principles, algorithmic execution, and architectural constraints governing ${tTopic} in ${cName}. Detail the primary trade-offs.`
-                  : i === 2
-                  ? `Analyze the failure handling, state synchronization, and performance optimization mechanisms utilized in ${tTopic}. How does the architecture maintain stability under scale?`
-                  : `Evaluate the design considerations and security/consistency boundaries of ${tTopic} in ${cName}. Contrast its execution pipeline with alternative paradigms.`,
-                options: [],
-                correctOptionId: null,
-                modelAnswer: `In ${cName}, ${tTopic} mandates strict state isolation, fault-tolerant execution, and deterministic latency envelopes. Deployments must balance operational throughput against distributed consensus consistency, ensuring state transitions remain decoupled and auditable.`,
-                keyPoints: [
-                  `Core theoretical foundation and architectural definitions of ${tTopic} (2 Marks)`,
-                  `Execution workflow, pipeline design, and state constraints (2 Marks)`,
-                  `Industry trade-off analysis and practical deployment validation (1 Mark)`
-                ],
-                rubric: "5 Marks: 2M for foundational definitions; 2M for architecture and workflow; 1M for industrial trade-off analysis.",
-                explanation: `Academic benchmark for ${cName} examining theoretical depth and architectural implementation of ${tTopic}.`
-              });
-            } else {
-              fallbackPool.push({
-                id: qid,
-                courseId: cId,
-                courseName: cName,
-                unit: `Unit ${i}: ${tTopic}`,
-                topic: tTopic,
-                type: 'MCQ',
-                difficulty: aiGenDifficulty,
-                marks: marksVal,
-                negativeMarks: negVal,
-                bloomsLevel: aiGenDifficulty === 'Easy' ? 'Knowledge' : aiGenDifficulty === 'Medium' ? 'Application' : 'Analysis',
-                questionText: i === 1
-                  ? `Which core architectural principle governs the deterministic execution and state integrity of ${tTopic} in ${cName}?`
-                  : i === 2
-                  ? `During high-throughput production load, what metric directly reflects operational stability in ${tTopic}?`
-                  : `What protocol ensures fault-tolerant state recovery in ${tTopic} across distributed node failures?`,
-                options: [
-                  { id: 'opt_1', text: `Decoupled state management with deterministic quorum consensus in ${tTopic}` },
-                  { id: 'opt_2', text: `Unbounded asynchronous buffer polling without backpressure controls` },
-                  { id: 'opt_3', text: `Monolithic thread serialization on an unsegmented shared lock` },
-                  { id: 'opt_4', text: `Unreplicated volatile memory allocation without snapshot recovery` }
-                ],
-                correctOptionId: 'opt_1',
-                explanation: `In ${cName}, robust implementations of ${tTopic} require deterministic state replication and quorum consensus to eliminate single points of failure.`
-              });
-            }
-          }
-          setAiGenResults(fallbackPool);
-          setAiGenSelectedIds(fallbackPool.map(q => q.id));
+          console.error('AI question generation error:', err);
+          const errMsg = 'Failed to connect to AI generation server. Please verify backend connectivity.';
           setAiGenLoading(false);
-          setEditingQuestionId(null);
-          setEditDraft(null);
-          triggerToast('AI Items Ready', `Generated ${fallbackPool.length} ${isSub ? 'Subjective' : 'MCQ'} items via Curricular Synthesizer.`);
-        }, 500);
+          setAiGenError(errMsg);
+          triggerToast('Connection Error', errMsg, 'error');
+          return;
+        }
       };
 
       // In-Panel Question Editing & Batch Item Management
@@ -5745,14 +5691,94 @@
                       </p>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowAiQuestionModal(false)}
-                    className="w-8 h-8 rounded-xl bg-slate-900 border border-slate-700/80 text-slate-400 hover:text-slate-100 flex items-center justify-center transition-all"
-                  >
-                    ✕
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowAiKeySettings(!showAiKeySettings)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all flex items-center gap-1.5 ${
+                        aiGenApiKey
+                          ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-300'
+                          : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white'
+                      }`}
+                      title="AI Provider API Key (Google Gemini / OpenAI)"
+                    >
+                      <span>⚙️</span>
+                      <span>{aiGenApiKey ? 'AI Key Active' : 'AI Provider Key'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowAiQuestionModal(false)}
+                      className="w-8 h-8 rounded-xl bg-slate-900 border border-slate-700/80 text-slate-400 hover:text-slate-100 flex items-center justify-center transition-all"
+                    >
+                      ✕
+                    </button>
+                  </div>
                 </div>
+
+                {/* AI Provider Key Settings Drawer */}
+                {showAiKeySettings && (
+                  <div className="p-3.5 rounded-2xl bg-slate-950 border border-indigo-500/40 space-y-2 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-slate-200 flex items-center gap-1.5">
+                        <span>🤖</span> Live AI Provider Key (Zero-Fake Guarantee)
+                      </span>
+                      <span className="text-[10px] text-emerald-400 font-mono">100% Real Generation</span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 leading-relaxed">
+                      CredGen generates genuine, curriculum-tested questions using <strong>Google Gemini</strong> or <strong>OpenAI</strong>.
+                      Get a 100% free Google Gemini key at{' '}
+                      <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer" className="text-indigo-400 underline font-semibold">
+                        Google AI Studio (aistudio.google.com/apikey)
+                      </a>{' '}
+                      (zero cost, no credit card required).
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="password"
+                        value={aiGenApiKey}
+                        onChange={e => {
+                          const v = e.target.value;
+                          setAiGenApiKey(v);
+                          localStorage.setItem('credgen_ai_api_key', v);
+                          if (aiGenError) setAiGenError('');
+                        }}
+                        placeholder="Paste Gemini Key (AIza...) or OpenAI Key (sk-...)"
+                        className="flex-1 p-2 rounded-xl form-input text-xs font-mono"
+                      />
+                      {aiGenApiKey && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAiGenApiKey('');
+                            localStorage.removeItem('credgen_ai_api_key');
+                          }}
+                          className="px-2.5 py-1.5 rounded-xl bg-rose-950/60 border border-rose-800 text-rose-300 text-xs hover:bg-rose-900/60"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Honest Diagnostic Error Notice */}
+                {aiGenError && (
+                  <div className="p-3.5 rounded-2xl bg-amber-950/70 border border-amber-600/60 text-xs text-amber-200 flex items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="font-bold flex items-center gap-1.5 text-amber-100">
+                        <span>⚠️</span> AI Assessment Generation Notice
+                      </div>
+                      <p className="text-[11px] text-amber-300/90 leading-relaxed">{aiGenError}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowAiKeySettings(true)}
+                      className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold text-[11px] whitespace-nowrap shadow"
+                    >
+                      ⚙️ Configure Key
+                    </button>
+                  </div>
+                )}
 
                 {/* Configuration Panel */}
                 <div className="p-4 sm:p-5 rounded-2xl bg-slate-900/90 border border-indigo-500/30 space-y-4 shadow-md">
