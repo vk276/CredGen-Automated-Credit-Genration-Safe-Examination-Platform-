@@ -126,12 +126,20 @@ export const AppProvider = ({ children }) => {
   // Auth Functions: Strict Password Checking
   const loginUser = (identifier, password, role) => {
     const ident = (identifier || '').trim().toLowerCase();
+    const cleanDigits = (identifier || '').replace(/\D/g, '');
     const matched = users.find(u => {
+      const isVivekAlias = u.id === 'usr_admin_vivek' && (
+        ident === 'vivek.admin@credgen.mmdu.ac.in' ||
+        ident === 'vr5655881@gmail.com' ||
+        ident === '11242634' ||
+        ident === '7281041275' ||
+        ident === 'vivek'
+      );
       const matchEmail = (u.email || '').toLowerCase() === ident;
-      const matchPhone = (u.phone || '').replace(/\s+/g, '') === ident.replace(/\s+/g, '');
+      const matchPhone = (u.phone || '').replace(/\D/g, '') === cleanDigits && cleanDigits.length >= 10;
       const matchRoll = (u.rollNo || '').toLowerCase() === ident;
       const matchFaculty = (u.facultyId || '').toLowerCase() === ident;
-      return (matchEmail || matchPhone || matchRoll || matchFaculty) && u.role === role;
+      return (isVivekAlias || matchEmail || matchPhone || matchRoll || matchFaculty) && (!role || u.role === role);
     });
 
     if (!matched) {

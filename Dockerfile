@@ -11,7 +11,7 @@ RUN mkdir -p /data
 COPY . /app
 
 # Expose backend REST API port
-EXPOSE 5000
+EXPOSE 5000 10000 5173
 
 # Start CredGen backend server with SQLite persistence
 CMD ["python", "server.py"]
