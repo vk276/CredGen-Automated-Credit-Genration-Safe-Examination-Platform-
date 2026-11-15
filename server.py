@@ -228,7 +228,28 @@ Examination Control Board & Department of Computer Science & Engineering
         except Exception as e:
             print(f"[RESEND-API] Notice: {e}")
 
-    # 3. Standard SMTP (with IPv4 forcing & auto-port fallback 587/465)
+    # 3. Google Apps Script Webhook (Direct Gmail sending via HTTPS 443)
+    gmail_webhook = os.environ.get("GMAIL_WEBHOOK_URL", "").strip()
+    if gmail_webhook:
+        try:
+            req = urllib.request.Request(
+                gmail_webhook,
+                data=json.dumps({
+                    "to": recipient_email,
+                    "subject": subject,
+                    "html": html_text,
+                    "text": plain_text
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if 200 <= resp.status < 300:
+                    return True, "Verification code sent directly to your Gmail via Google Apps Script Webhook."
+        except Exception as e:
+            print(f"[GMAIL-WEBHOOK] Notice: {e}")
+
+    # 4. Standard SMTP (with IPv4 forcing & auto-port fallback 587/465)
     smtp_host = os.environ.get("SMTP_HOST", "smtp.gmail.com").strip()
     smtp_port_raw = os.environ.get("SMTP_PORT", "587").strip()
     smtp_port = int(smtp_port_raw) if smtp_port_raw.isdigit() else 587
