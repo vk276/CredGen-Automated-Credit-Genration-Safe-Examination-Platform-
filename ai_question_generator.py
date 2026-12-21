@@ -321,37 +321,115 @@ def parse_ai_json_response(raw_text):
         return {"questions": parsed}
     return parsed
 
-def call_gemini_api(api_key, system_prompt, user_prompt, model="gemini-2.5-flash", timeout=35):
-    """Invoke Google Gemini API with native JSON schema formatting and fast non-thinking mode."""
+# Cache discovered Gemini models in memory (per API key hash) for 1 hour
+_GEMINI_MODEL_CACHE = {}
+
+def discover_gemini_models(api_key, timeout=12):
+    """
+    Dynamically query Google Gemini's ListModels API to pick the best currently available
+    Flash text-generation models for this API key (never breaks when Google retires old models).
+    """
+    import hashlib
+    key_hash = hashlib.sha256(str(api_key).encode('utf-8')).hexdigest()[:16]
+    now = time.time()
+    cached = _GEMINI_MODEL_CACHE.get(key_hash)
+    if cached and (now - cached['ts'] < 3600) and cached['models']:
+        return list(cached['models'])
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}&pageSize=100"
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode('utf-8'))
+        candidates = []
+        skip_tokens = (
+            'tts', 'image', 'imagen', 'veo', 'audio', 'native-audio', 'embedding',
+            'aqa', 'robotics', 'computer-use', 'bisect', 'transcribe', 'live',
+            'lyria', 'learnlm', 'tuning', 'whisper'
+        )
+        for m in data.get('models', []):
+            methods = m.get('supportedGenerationMethods') or []
+            if 'generateContent' not in methods:
+                continue
+            name = (m.get('name') or '').replace('models/', '').strip()
+            low = name.lower()
+            if not low.startswith('gemini-'):
+                continue
+            if any(tok in low for tok in skip_tokens):
+                continue
+            # Prefer stable flash / flash-lite models, then pro, newest version first
+            ver_match = re.search(r'gemini-(\d+)(?:\.(\d+))?', low)
+            major = int(ver_match.group(1)) if ver_match else 0
+            minor = int(ver_match.group(2) or 0) if ver_match else 0
+            is_flash_lite = 1 if 'flash-lite' in low else 0
+            is_flash = 1 if ('flash' in low and not is_flash_lite) else 0
+            is_latest = 1 if 'latest' in low else 0
+            is_preview = 1 if ('preview' in low or 'exp' in low) else 0
+            # Higher score = tried earlier
+            score = (
+                1 if (is_flash or is_flash_lite) else 0,
+                major * 100 + minor,
+                1 if is_flash else 0,
+                0 if is_preview else 1,
+                0 if is_latest else 1
+            )
+            candidates.append((score, name))
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        models = [name for _, name in candidates[:6]]
+        if models:
+            _GEMINI_MODEL_CACHE[key_hash] = {'ts': now, 'models': models}
+            return list(models)
+    except Exception as e:
+        print(f"[GEMINI-DISCOVER] Notice: {e}")
+
+    # Static fallback if ListModels is unreachable
+    return ["gemini-3.8-flash", "gemini-3-flash-preview", "gemini-flash-latest", "gemini-2.5-flash"]
+
+def call_gemini_api(api_key, system_prompt, user_prompt, model="gemini-flash-latest", timeout=35):
+    """Invoke Google Gemini API with native JSON schema formatting and fast low-thinking mode."""
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-    gen_config = {
+    base_gen_config = {
         "responseMimeType": "application/json",
         "temperature": 0.3
     }
-    # Gemini 2.5 models enable thinking tokens by default, which can take 20-40s and time out on free tier.
-    # Setting thinkingBudget=0 makes structured JSON generation return in ~1-3 seconds.
-    if model.startswith("gemini-2.5") or model == "gemini-flash-latest":
-        gen_config["thinkingConfig"] = {"thinkingBudget": 0}
-    payload = {
-        "contents": [
-            {
-                "role": "user",
-                "parts": [{"text": f"{system_prompt}\n\nTask:\n{user_prompt}"}]
-            }
-        ],
-        "generationConfig": gen_config
-    }
-    req = urllib.request.Request(
-        url,
-        headers={"Content-Type": "application/json"},
-        data=json.dumps(payload).encode('utf-8')
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode('utf-8'))
-        parts = data['candidates'][0]['content']['parts']
-        # Skip any thought parts if present and pick the final JSON text part
-        text = next((p['text'] for p in reversed(parts) if p.get('text') and not p.get('thought')), parts[-1]['text'])
-        return parse_ai_json_response(text)
+    def _do_request(gen_cfg):
+        payload = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": f"{system_prompt}\n\nTask:\n{user_prompt}"}]
+                }
+            ],
+            "generationConfig": gen_cfg
+        }
+        req = urllib.request.Request(
+            url,
+            headers={"Content-Type": "application/json"},
+            data=json.dumps(payload).encode('utf-8')
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode('utf-8'))
+            parts = data['candidates'][0]['content']['parts']
+            text = next((p['text'] for p in reversed(parts) if p.get('text') and not p.get('thought')), parts[-1]['text'])
+            return parse_ai_json_response(text)
+
+    # Disable/minimize thinking overhead for faster structured JSON generation where supported
+    low = model.lower()
+    fast_cfg = dict(base_gen_config)
+    if low.startswith("gemini-2.5") or low == "gemini-flash-latest":
+        fast_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+    elif low.startswith("gemini-3"):
+        fast_cfg["thinkingConfig"] = {"thinkingLevel": "low"}
+
+    try:
+        return _do_request(fast_cfg)
+    except urllib.error.HTTPError as e:
+        if e.code == 400 and "thinkingConfig" in fast_cfg:
+            err_body = e.read().decode('utf-8', errors='ignore')
+            if "thinking" in err_body.lower() or "unknown name" in err_body.lower() or "invalid" in err_body.lower():
+                return _do_request(base_gen_config)
+            raise RuntimeError(f"HTTP 400: {err_body[:180]}")
+        raise
 
 def call_openai_compatible_api(api_key, system_prompt, user_prompt, model="gpt-4o-mini", base_url="https://api.openai.com/v1", timeout=25, extra_headers=None):
     """Invoke OpenAI or any OpenAI-compatible API (Groq, OpenRouter, etc.)."""
@@ -387,7 +465,7 @@ def check_ai_provider_status():
     return {
         "gemini": {
             "configured": bool(keys.get('gemini')),
-            "model": os.environ.get('GEMINI_MODEL', 'gemini-2.5-flash'),
+            "model": os.environ.get('GEMINI_MODEL', 'auto (latest Flash)'),
             "provider": "Google Gemini",
             "freeTierAvailable": True,
             "keyLink": "https://aistudio.google.com/apikey"
@@ -456,17 +534,17 @@ def generate_real_ai_assessment_items(course_id, course_name, topic, difficulty,
     raw_questions = None
     engine_used = None
 
-    # Priority 1: Google Gemini (fast current models first; record every model error clearly)
+    # Priority 1: Google Gemini (dynamically discover live models for this API key so retirements never break it)
     if keys.get('gemini'):
         env_gem_model = (os.environ.get('GEMINI_MODEL') or '').strip()
         gem_models = []
         if env_gem_model:
             gem_models.append(env_gem_model)
-        for m in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-flash-latest"):
+        for m in discover_gemini_models(keys['gemini']):
             if m not in gem_models:
                 gem_models.append(m)
         gem_errors = []
-        for model in gem_models:
+        for model in gem_models[:4]:
             try:
                 gem_res = call_gemini_api(keys['gemini'], system_prompt, user_prompt, model=model, timeout=30)
                 if isinstance(gem_res, dict) and gem_res.get('questions'):
@@ -475,7 +553,11 @@ def generate_real_ai_assessment_items(course_id, course_name, topic, difficulty,
                     break
                 gem_errors.append(f"{model}: empty questions payload")
             except urllib.error.HTTPError as e:
-                err_body = e.read().decode('utf-8', errors='ignore')
+                err_body = ''
+                try:
+                    err_body = e.read().decode('utf-8', errors='ignore')
+                except Exception:
+                    pass
                 gem_errors.append(f"{model} HTTP {e.code}: {err_body[:140]}")
                 # Only abort immediately on hard invalid-key auth errors
                 if e.code in (400, 401, 403) and ("API_KEY_INVALID" in err_body or "API key not valid" in err_body or e.code in (401, 403)):
