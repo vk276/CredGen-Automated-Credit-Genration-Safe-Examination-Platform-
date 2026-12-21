@@ -162,7 +162,7 @@ export const AuthModal = ({ isOpen, onClose }) => {
             {activeTab === 'login' ? 'Sign in to CredGen' : activeTab === 'register' ? 'Register New Account' : 'Verify Email & Mobile'}
           </h2>
           <p className="text-[11px] text-slate-400 mt-0.5">
-            Official Examination & Credit Generation System • MMDU
+            Official Examination & Credit Generation System • CredGen
           </p>
         </div>
 

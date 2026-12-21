@@ -114,7 +114,7 @@ export const AdminDashboard = () => {
           <div className="flex items-center justify-between mb-4">
             <div>
               <h3 className="text-base font-semibold text-slate-200">Academic Departments & Enrollment</h3>
-              <p className="text-xs text-slate-400">Accredited engineering divisions under MMDU</p>
+              <p className="text-xs text-slate-400">Accredited engineering divisions under CredGen</p>
             </div>
             <button 
               onClick={() => setCurrentView('dept_mgmt')}

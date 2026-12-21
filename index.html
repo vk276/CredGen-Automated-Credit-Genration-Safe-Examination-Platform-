@@ -7,7 +7,7 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>CredGen — Examination & Academic Credit Management Platform | MMDU</title>
+  <title>CredGen — Examination & Academic Credit Management Platform</title>
   
   <!-- Resilient Non-Blocking Mobile Diagnostic Trap -->
   <script>
@@ -570,7 +570,7 @@
   <div id="root" class="relative z-10 flex flex-col min-h-screen">
     <div id="app-preloader" style="min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; background: #040711; color: #f1f5f9; font-family: 'Plus Jakarta Sans', system-ui, sans-serif; padding: 24px; text-align: center;">
       <div style="width: 52px; height: 52px; border: 3px solid rgba(99, 102, 241, 0.2); border-top: 3px solid #6366f1; border-radius: 50%; animation: credgenSpin 0.9s linear infinite; margin-bottom: 20px;"></div>
-      <div style="font-size: 18px; font-weight: 800; letter-spacing: -0.02em; color: #f8fafc; font-family: 'Outfit', sans-serif;">CredGen — MMDU Mullana</div>
+      <div style="font-size: 18px; font-weight: 800; letter-spacing: -0.02em; color: #f8fafc; font-family: 'Outfit', sans-serif;">CredGen</div>
       <div style="font-size: 12px; color: #94a3b8; margin-top: 6px; font-mono;">Initializing Secure Examination Platform...</div>
       <style>@keyframes credgenSpin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }</style>
     </div>
@@ -7187,9 +7187,6 @@
                 <div>
                   <div className="flex items-center gap-2">
                     <span className="text-lg font-black tracking-tight hero-gradient-text">CredGen</span>
-                    <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-md bg-gradient-to-r from-indigo-950/80 to-purple-950/80 text-indigo-300 border border-indigo-500/30">
-                      MMDU Mullana
-                    </span>
                     <span className="hidden lg:inline-flex items-center gap-1 text-[10px] font-mono text-emerald-400 px-2 py-0.5 rounded-full bg-emerald-950/60 border border-emerald-500/30">
                       <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                       Session 2025-26
@@ -7331,16 +7328,13 @@
                 {/* Interactive Dynamic Node Constellation Network */}
                 <HeroConstellationCanvas />
                 
-                {/* University Institutional Banner Badge with Rotating Border Beam */}
+                {/* Brand Banner Badge with Rotating Border Beam */}
                 <div className="relative z-10 inline-block border-beam-container shadow-glow-brand animate-cascade-1">
                   <div className="border-beam-content inline-flex items-center gap-2.5 px-4 py-1.5 text-indigo-300 text-xs font-semibold">
                     <span className="p-1 rounded-full bg-indigo-500/20 text-indigo-300">
                       <Icons.Building />
                     </span>
-                    <span className="font-display">Maharishi Markandeshwar (Deemed to be University), Mullana</span>
-                    <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-bold gold-shimmer-badge">
-                      NAAC Grade A++
-                    </span>
+                    <span className="font-display">CredGen</span>
                   </div>
                 </div>
 
@@ -7471,7 +7465,7 @@
               <div className="text-center space-y-2">
                 <h1 className="text-3xl font-extrabold text-slate-100">Institutional Examination Support Cell</h1>
                 <p className="text-xs text-slate-400 max-w-lg mx-auto">
-                  Maharishi Markandeshwar (Deemed to be University), Mullana — Examination Control Division
+                  CredGen — Examination Control Division
                 </p>
               </div>
 
@@ -7490,11 +7484,6 @@
                       <div className="font-semibold text-slate-200">Faculty Guide & Academic Controller</div>
                       <div className="text-slate-400">Dr. Vinsha Sumra (Professor, Computer Science & Engineering)</div>
                       <div className="text-[11px] text-indigo-400 font-mono">vinsha.sumra@mmdu.ac.in</div>
-                    </div>
-
-                    <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
-                      <div className="font-semibold text-slate-200">University Campus Location</div>
-                      <div className="text-slate-400">M. M. Engineering College, Mullana, Ambala – 133207, Haryana, India</div>
                     </div>
                   </div>
                 </div>
@@ -7668,7 +7657,7 @@
                      'Credentials Reset Complete'}
                   </h2>
                   <p className="text-xs text-slate-400">
-                    {authFlowStep.startsWith('forgot_') ? 'Cryptographically Secured PBKDF2 Password Recovery' : 'Maharishi Markandeshwar (Deemed to be University), Mullana'}
+                    {authFlowStep.startsWith('forgot_') ? 'Cryptographically Secured PBKDF2 Password Recovery' : 'CredGen'}
                   </p>
                 </div>
 
@@ -8215,7 +8204,7 @@
                           onChange={e => setRegAgreeTerms(e.target.checked)}
                           className="rounded border-slate-700 text-brand-600 focus:ring-brand-500"
                         />
-                        <span>I agree to MMDU academic regulations & UGC CBCS policies</span>
+                        <span>I agree to CredGen academic regulations & UGC CBCS policies</span>
                       </label>
                       <button
                         type="button"
@@ -8471,7 +8460,7 @@
                               {currentUser.name}
                             </h1>
                             <p className="text-xs text-slate-400 mt-0.5">
-                              {currentUser.designation || currentUser.department} • {currentUser.institution || 'MMDU Mullana'}
+                              {currentUser.designation || currentUser.department} • CredGen
                             </p>
                           </div>
                         </div>
@@ -13241,7 +13230,7 @@
           <footer className="w-full glass-nav border-t border-slate-800 py-6 px-4 text-center text-xs text-slate-500 space-y-2">
             <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-3">
               <div className="text-left">
-                <span className="font-semibold text-slate-400">CredGen Institutional Platform</span> • MMDU Mullana (CSE Session 2026–2027)
+                <span className="font-semibold text-slate-400">CredGen</span>
               </div>
               <div className="flex items-center gap-4 text-slate-400 font-medium">
                 <button onClick={() => setCurrentView('landing')} className="hover:text-slate-200">Home</button>
