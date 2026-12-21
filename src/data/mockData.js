@@ -6,7 +6,7 @@ export const INITIAL_USERS = [
     name: 'Vivek Kumar',
     email: 'vr5655881@gmail.com',
     phone: '7281041275',
-    password: 'Vivek@Admin2026#',
+    password: 'vivek@admin2026#',
     role: 'ADMIN',
     rollNo: '11242634',
     department: 'Examination Control Board & CSE',

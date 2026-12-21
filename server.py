@@ -915,7 +915,7 @@ def init_database():
     seed_accounts = [
         (
             'usr_admin_vivek', 'Vivek Kumar', 'vr5655881@gmail.com', '7281041275',
-            'Vivek@Admin2026#', 'ADMIN', 'Examination Control Board & CSE',
+            'vivek@admin2026#', 'ADMIN', 'Examination Control Board & CSE',
             'Maharishi Markandeshwar (Deemed to be University), Mullana',
             'Chief Administrator & Project Lead', '11242634', None
         ),
