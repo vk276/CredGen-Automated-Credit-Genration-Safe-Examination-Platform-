@@ -365,17 +365,29 @@ def discover_gemini_models(api_key, timeout=12):
             is_flash = 1 if ('flash' in low and not is_flash_lite) else 0
             is_latest = 1 if 'latest' in low else 0
             is_preview = 1 if ('preview' in low or 'exp' in low) else 0
-            # Higher score = tried earlier
+            # Higher score = tried earlier; prioritize flash-lite (fastest & lowest 503 congestion on free tier),
+            # then flash, newest version first.
             score = (
-                1 if (is_flash or is_flash_lite) else 0,
+                1 if (is_flash_lite or is_flash) else 0,
                 major * 100 + minor,
-                1 if is_flash else 0,
+                1 if is_flash_lite else 0,
                 0 if is_preview else 1,
                 0 if is_latest else 1
             )
             candidates.append((score, name))
         candidates.sort(key=lambda x: x[0], reverse=True)
-        models = [name for _, name in candidates[:6]]
+        # Interleave flash-lite and flash models so congested flagship models fail over to lite immediately
+        lites = [name for _, name in candidates if 'flash-lite' in name.lower()]
+        flashes = [name for _, name in candidates if 'flash' in name.lower() and 'flash-lite' not in name.lower()]
+        others = [name for _, name in candidates if 'flash' not in name.lower()]
+        ordered = []
+        for idx in range(max(len(lites), len(flashes), 0)):
+            if idx < len(lites):
+                ordered.append(lites[idx])
+            if idx < len(flashes):
+                ordered.append(flashes[idx])
+        ordered.extend(others)
+        models = ordered[:8]
         if models:
             _GEMINI_MODEL_CACHE[key_hash] = {'ts': now, 'models': models}
             return list(models)
@@ -544,9 +556,9 @@ def generate_real_ai_assessment_items(course_id, course_name, topic, difficulty,
             if m not in gem_models:
                 gem_models.append(m)
         gem_errors = []
-        for model in gem_models[:4]:
+        for model in gem_models[:6]:
             try:
-                gem_res = call_gemini_api(keys['gemini'], system_prompt, user_prompt, model=model, timeout=30)
+                gem_res = call_gemini_api(keys['gemini'], system_prompt, user_prompt, model=model, timeout=18)
                 if isinstance(gem_res, dict) and gem_res.get('questions'):
                     raw_questions = gem_res['questions']
                     engine_used = f"Google Gemini ({model})"
