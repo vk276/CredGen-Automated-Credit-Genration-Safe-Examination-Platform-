@@ -300,7 +300,28 @@ def validate_question_batch(raw_questions, topic, course_name, is_subjective):
 
     return valid_batch
 
-def call_gemini_api(api_key, system_prompt, user_prompt, model="gemini-1.5-flash", timeout=22):
+def parse_ai_json_response(raw_text):
+    """Parse JSON returned by an LLM, gracefully stripping markdown code fences if present."""
+    if not raw_text:
+        return None
+    cleaned = str(raw_text).strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r'^```(?:json)?\s*', '', cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r'\s*```$', '', cleaned)
+        cleaned = cleaned.strip()
+    try:
+        parsed = json.loads(cleaned)
+    except Exception:
+        # Attempt extracting outermost JSON object or array
+        obj_match = re.search(r'(\{[\s\S]*\}|\[[\s\S]*\])', cleaned)
+        if not obj_match:
+            raise
+        parsed = json.loads(obj_match.group(1))
+    if isinstance(parsed, list):
+        return {"questions": parsed}
+    return parsed
+
+def call_gemini_api(api_key, system_prompt, user_prompt, model="gemini-2.5-flash", timeout=25):
     """Invoke Google Gemini API with native JSON schema formatting."""
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
     payload = {
@@ -323,9 +344,9 @@ def call_gemini_api(api_key, system_prompt, user_prompt, model="gemini-1.5-flash
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode('utf-8'))
         text = data['candidates'][0]['content']['parts'][0]['text']
-        return json.loads(text)
+        return parse_ai_json_response(text)
 
-def call_openai_compatible_api(api_key, system_prompt, user_prompt, model="gpt-4o-mini", base_url="https://api.openai.com/v1", timeout=22):
+def call_openai_compatible_api(api_key, system_prompt, user_prompt, model="gpt-4o-mini", base_url="https://api.openai.com/v1", timeout=25, extra_headers=None):
     """Invoke OpenAI or any OpenAI-compatible API (Groq, OpenRouter, etc.)."""
     url = f"{base_url.rstrip('/')}/chat/completions"
     payload = {
@@ -337,29 +358,46 @@ def call_openai_compatible_api(api_key, system_prompt, user_prompt, model="gpt-4
         "response_format": {"type": "json_object"},
         "temperature": 0.3
     }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json"
+    }
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(
         url,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json"
-        },
+        headers=headers,
         data=json.dumps(payload).encode('utf-8')
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode('utf-8'))
         content = data['choices'][0]['message']['content']
-        return json.loads(content)
+        return parse_ai_json_response(content)
 
 def check_ai_provider_status():
     """Diagnostic check of configured AI providers."""
     keys = get_configured_ai_keys()
-    status = {
+    return {
         "gemini": {
             "configured": bool(keys.get('gemini')),
-            "model": "gemini-1.5-flash",
+            "model": os.environ.get('GEMINI_MODEL', 'gemini-2.5-flash'),
             "provider": "Google Gemini",
             "freeTierAvailable": True,
             "keyLink": "https://aistudio.google.com/apikey"
+        },
+        "groq": {
+            "configured": bool(keys.get('groq')),
+            "model": os.environ.get('GROQ_MODEL', 'llama-3.3-70b-versatile'),
+            "provider": "Groq",
+            "freeTierAvailable": True,
+            "keyLink": "https://console.groq.com/keys"
+        },
+        "openrouter": {
+            "configured": bool(keys.get('openrouter')),
+            "model": os.environ.get('OPENROUTER_MODEL', 'google/gemini-2.0-flash-exp:free'),
+            "provider": "OpenRouter",
+            "freeTierAvailable": True,
+            "keyLink": "https://openrouter.ai/keys"
         },
         "openai": {
             "configured": bool(keys.get('openai')),
@@ -367,9 +405,9 @@ def check_ai_provider_status():
             "provider": "OpenAI",
             "freeTierAvailable": False,
             "keyLink": "https://platform.openai.com/api-keys"
-        }
+        },
+        "anyConfigured": bool(keys.get('gemini') or keys.get('openai') or keys.get('groq') or keys.get('openrouter'))
     }
-    return status
 
 def generate_real_ai_assessment_items(course_id, course_name, topic, difficulty, count, is_subjective, custom_api_key=None, custom_provider=None):
     """
@@ -387,13 +425,21 @@ def generate_real_ai_assessment_items(course_id, course_name, topic, difficulty,
 
     keys = get_configured_ai_keys()
     
-    # Custom API Key from request header or body
+    # Custom API Key from request header or body — detect provider accurately by key prefix
     if custom_api_key and str(custom_api_key).strip():
         k = str(custom_api_key).strip()
-        if custom_provider == 'gemini' or (k.startswith('AIza') or not k.startswith('sk-')):
+        prov = (custom_provider or '').strip().lower()
+        if prov == 'gemini' or k.startswith('AIza'):
             keys['gemini'] = k
-        else:
+        elif prov == 'groq' or k.startswith('gsk_'):
+            keys['groq'] = k
+        elif prov == 'openrouter' or k.startswith('sk-or-'):
+            keys['openrouter'] = k
+        elif prov == 'openai' or k.startswith('sk-'):
             keys['openai'] = k
+        else:
+            # Default fallback for unknown key formats: try Gemini first
+            keys['gemini'] = k
 
     system_prompt, user_prompt, blooms, marks_val, neg_val = build_ai_prompts(
         course_id, course_name, topic_clean, difficulty, count, is_subjective
@@ -403,24 +449,77 @@ def generate_real_ai_assessment_items(course_id, course_name, topic, difficulty,
     raw_questions = None
     engine_used = None
 
-    # Priority 1: Google Gemini (if key available)
+    # Priority 1: Google Gemini (try current non-deprecated models; continue on 404/429/503)
     if keys.get('gemini'):
-        for model in ("gemini-1.5-flash", "gemini-2.0-flash"):
+        env_gem_model = (os.environ.get('GEMINI_MODEL') or '').strip()
+        gem_models = []
+        if env_gem_model:
+            gem_models.append(env_gem_model)
+        for m in ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"):
+            if m not in gem_models:
+                gem_models.append(m)
+        for model in gem_models:
             try:
                 gem_res = call_gemini_api(keys['gemini'], system_prompt, user_prompt, model=model)
-                if isinstance(gem_res, dict) and 'questions' in gem_res:
+                if isinstance(gem_res, dict) and gem_res.get('questions'):
                     raw_questions = gem_res['questions']
                     engine_used = f"Google Gemini ({model})"
                     break
+                provider_errors['gemini'] = f"{model}: empty questions payload"
             except urllib.error.HTTPError as e:
                 err_body = e.read().decode('utf-8', errors='ignore')
-                provider_errors['gemini'] = f"HTTP {e.code}: {err_body[:150]}"
-                break
+                provider_errors['gemini'] = f"HTTP {e.code} ({model}): {err_body[:180]}"
+                # Only abort immediately on hard invalid-key auth errors
+                if e.code in (400, 401, 403) and ("API_KEY_INVALID" in err_body or "API key not valid" in err_body or e.code in (401, 403)):
+                    break
+                # On 404 (retired model), 429 (model rate limit), or 503 (busy), try next Gemini model
+                continue
             except Exception as e:
-                provider_errors['gemini'] = str(e)[:150]
-                break
+                provider_errors['gemini'] = f"{model}: {str(e)[:150]}"
+                continue
 
-    # Priority 2: OpenAI GPT-4o-mini (if Gemini unavailable or OpenAI key present)
+    # Priority 2: Groq (free tier, ultra-fast)
+    if not raw_questions and keys.get('groq'):
+        try:
+            groq_model = os.environ.get('GROQ_MODEL', 'llama-3.3-70b-versatile')
+            groq_res = call_openai_compatible_api(
+                keys['groq'],
+                system_prompt,
+                user_prompt,
+                model=groq_model,
+                base_url="https://api.groq.com/openai/v1"
+            )
+            if isinstance(groq_res, dict) and groq_res.get('questions'):
+                raw_questions = groq_res['questions']
+                engine_used = f"Groq ({groq_model})"
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode('utf-8', errors='ignore')
+            provider_errors['groq'] = f"HTTP {e.code}: {err_body[:180]}"
+        except Exception as e:
+            provider_errors['groq'] = str(e)[:150]
+
+    # Priority 3: OpenRouter (supports free & multi-provider models)
+    if not raw_questions and keys.get('openrouter'):
+        try:
+            or_model = os.environ.get('OPENROUTER_MODEL', 'google/gemini-2.0-flash-exp:free')
+            or_res = call_openai_compatible_api(
+                keys['openrouter'],
+                system_prompt,
+                user_prompt,
+                model=or_model,
+                base_url="https://openrouter.ai/api/v1",
+                extra_headers={"HTTP-Referer": "https://credgen.dpdns.org", "X-Title": "CredGen"}
+            )
+            if isinstance(or_res, dict) and or_res.get('questions'):
+                raw_questions = or_res['questions']
+                engine_used = f"OpenRouter ({or_model})"
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode('utf-8', errors='ignore')
+            provider_errors['openrouter'] = f"HTTP {e.code}: {err_body[:180]}"
+        except Exception as e:
+            provider_errors['openrouter'] = str(e)[:150]
+
+    # Priority 4: OpenAI GPT-4o-mini (if key configured)
     if not raw_questions and keys.get('openai'):
         try:
             oa_model = os.environ.get('OPENAI_MODEL', 'gpt-4o-mini')
@@ -431,30 +530,14 @@ def generate_real_ai_assessment_items(course_id, course_name, topic, difficulty,
                 model=oa_model,
                 base_url=keys['openai_base_url']
             )
-            if isinstance(oa_res, dict) and 'questions' in oa_res:
+            if isinstance(oa_res, dict) and oa_res.get('questions'):
                 raw_questions = oa_res['questions']
-                engine_used = f"OpenAI {oa_model}"
+                engine_used = f"OpenAI ({oa_model})"
         except urllib.error.HTTPError as e:
             err_body = e.read().decode('utf-8', errors='ignore')
-            provider_errors['openai'] = f"HTTP {e.code}: {err_body[:150]}"
+            provider_errors['openai'] = f"HTTP {e.code}: {err_body[:180]}"
         except Exception as e:
             provider_errors['openai'] = str(e)[:150]
-
-    # Priority 3: Groq / OpenRouter (if configured)
-    if not raw_questions and keys.get('groq'):
-        try:
-            groq_res = call_openai_compatible_api(
-                keys['groq'],
-                system_prompt,
-                user_prompt,
-                model="llama-3.3-70b-versatile",
-                base_url="https://api.groq.com/openai/v1"
-            )
-            if isinstance(groq_res, dict) and 'questions' in groq_res:
-                raw_questions = groq_res['questions']
-                engine_used = "Groq LLaMA 3.3 70B"
-        except Exception as e:
-            provider_errors['groq'] = str(e)[:150]
 
     # Validate output
     if raw_questions:
@@ -496,28 +579,31 @@ def generate_real_ai_assessment_items(course_id, course_name, topic, difficulty,
 
     # If we reach here, real AI generation could not be executed or failed.
     # We NEVER return synthetic keyword-injected fallbacks. Report the exact cause.
-    has_any_key = bool(keys.get('gemini') or keys.get('openai') or keys.get('groq') or custom_api_key)
+    has_any_key = bool(keys.get('gemini') or keys.get('openai') or keys.get('groq') or keys.get('openrouter') or custom_api_key)
     if not has_any_key:
         msg = (
             "Real AI Question Generation requires an active AI provider key. "
-            "Neither GEMINI_API_KEY nor OPENAI_API_KEY is configured on the server. "
-            "You can provide a 100% free Google Gemini API key from Google AI Studio (https://aistudio.google.com/apikey) "
-            "directly in the generator settings or set GEMINI_API_KEY in .env."
+            "No GEMINI_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY, or OPENAI_API_KEY is configured on the server. "
+            "Click 'Configure Key' above and paste a free Google Gemini key (https://aistudio.google.com/apikey) "
+            "or free Groq key (https://console.groq.com/keys) — or add it in Render Environment Variables."
         )
         status_code = 422
     else:
         reasons = []
         for prov, err in provider_errors.items():
-            if '429' in err or 'credit' in err or 'quota' in err:
-                reasons.append(f"{prov.upper()} quota exhausted (429 insufficient credits)")
-            elif '401' in err or '403' in err:
-                reasons.append(f"{prov.upper()} unauthorized / invalid key")
+            low = err.lower()
+            if '429' in err or 'credit' in low or 'quota' in low:
+                reasons.append(f"{prov.upper()} quota/billing exhausted (429)")
+            elif '401' in err or '403' in err or 'api_key_invalid' in low or 'api key not valid' in low:
+                reasons.append(f"{prov.upper()} invalid/unauthorized API key")
+            elif '404' in err:
+                reasons.append(f"{prov.upper()} model not found (404)")
             else:
-                reasons.append(f"{prov.upper()} ({err[:70]})")
+                reasons.append(f"{prov.upper()} ({err[:90]})")
         err_detail = "; ".join(reasons) if reasons else "Provider returned empty or malformed questions schema."
         msg = (
             f"AI Generation Failed: {err_detail}. "
-            "Please ensure your API key has active credits, or supply a free Google Gemini API key from Google AI Studio (https://aistudio.google.com/apikey)."
+            "Please paste a valid key with active quota (free Gemini at aistudio.google.com/apikey or free Groq at console.groq.com/keys) in 'Configure Key'."
         )
         status_code = 503
 
@@ -527,8 +613,10 @@ def generate_real_ai_assessment_items(course_id, course_name, topic, difficulty,
         "message": msg,
         "providerStatus": {
             "gemini": "Configured" if keys.get('gemini') else "Not Configured (Free at aistudio.google.com/apikey)",
+            "groq": "Configured" if keys.get('groq') else "Not Configured (Free at console.groq.com/keys)",
+            "openrouter": "Configured" if keys.get('openrouter') else "Not Configured (openrouter.ai/keys)",
             "openai": provider_errors.get('openai', 'Configured' if keys.get('openai') else 'Not Configured')
         },
         "providerErrors": provider_errors,
-        "requiredConfig": ["GEMINI_API_KEY", "OPENAI_API_KEY"]
+        "requiredConfig": ["GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY"]
     }, status_code

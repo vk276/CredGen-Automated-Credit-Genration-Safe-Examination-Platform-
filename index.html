@@ -2980,6 +2980,15 @@
       const [editDraft, setEditDraft] = useState(null);
       const [aiGenApiKey, setAiGenApiKey] = useState(() => localStorage.getItem('credgen_ai_api_key') || '');
       const [showAiKeySettings, setShowAiKeySettings] = useState(false);
+      const [showAiKeyPlain, setShowAiKeyPlain] = useState(false);
+      const [aiServerStatus, setAiServerStatus] = useState(null);
+
+      React.useEffect(() => {
+        fetch('/api/ai/provider-status')
+          .then(r => r.ok ? r.json() : null)
+          .then(d => { if (d) setAiServerStatus(d); })
+          .catch(() => {});
+      }, []);
       const [aiGenError, setAiGenError] = useState('');
 
       // Auth Flow State: 'login' | 'reg_step1' | 'reg_step2_email' | 'reg_step3_phone' | 'forgot_step1' | 'forgot_step2' | 'forgot_step3' | 'forgot_success'
@@ -4890,9 +4899,17 @@
         );
 
         try {
+          const cleanKey = (aiGenApiKey || '').trim();
+          const detectedProvider = cleanKey.startsWith('AIza') ? 'gemini'
+            : cleanKey.startsWith('gsk_') ? 'groq'
+            : cleanKey.startsWith('sk-or-') ? 'openrouter'
+            : cleanKey.startsWith('sk-') ? 'openai' : '';
           const resp = await fetch('/api/ai/generate-questions', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              ...(cleanKey ? { 'X-AI-API-Key': cleanKey } : {})
+            },
             body: JSON.stringify({
               courseId: cId,
               courseName: cName,
@@ -4900,7 +4917,8 @@
               difficulty: aiGenDifficulty,
               count: aiGenCount,
               type: isSub ? 'Subjective' : 'MCQ',
-              apiKey: (aiGenApiKey || '').trim()
+              apiKey: cleanKey,
+              provider: detectedProvider
             })
           });
           const data = await resp.json();
@@ -5034,7 +5052,7 @@
         });
         setQuestionBank(newBank);
         try {
-          await fetch('/api/questions', {
+          await fetch('/api/questions/bulk', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ questions: selected })
@@ -6123,24 +6141,42 @@
 
                 {/* AI Provider Key Settings Drawer */}
                 {showAiKeySettings && (
-                  <div className="p-3.5 rounded-2xl bg-slate-950 border border-indigo-500/40 space-y-2 text-xs">
-                    <div className="flex items-center justify-between">
+                  <div className="p-3.5 rounded-2xl bg-slate-950 border border-indigo-500/40 space-y-2.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-bold text-slate-200 flex items-center gap-1.5">
                         <span>🤖</span> Live AI Provider Key (Zero-Fake Guarantee)
                       </span>
-                      <span className="text-[10px] text-emerald-400 font-mono">100% Real Generation</span>
+                      <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
+                        aiGenApiKey || aiServerStatus?.anyConfigured
+                          ? 'text-emerald-300 bg-emerald-500/10 border-emerald-500/30'
+                          : 'text-amber-300 bg-amber-500/10 border-amber-500/30'
+                      }`}>
+                        {aiGenApiKey ? 'Custom Key Set' : aiServerStatus?.anyConfigured ? 'Server Key Active' : 'Key Required'}
+                      </span>
                     </div>
                     <p className="text-[11px] text-slate-400 leading-relaxed">
-                      CredGen generates genuine, curriculum-tested questions using <strong>Google Gemini</strong> or <strong>OpenAI</strong>.
-                      Get a 100% free Google Gemini key at{' '}
-                      <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer" className="text-indigo-400 underline font-semibold">
-                        Google AI Studio (aistudio.google.com/apikey)
-                      </a>{' '}
-                      (zero cost, no credit card required).
+                      Supports <strong>Google Gemini</strong> (free at{' '}
+                      <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer" className="text-indigo-400 underline font-semibold">aistudio.google.com/apikey</a>),{' '}
+                      <strong>Groq</strong> (free & fast at{' '}
+                      <a href="https://console.groq.com/keys" target="_blank" rel="noreferrer" className="text-indigo-400 underline font-semibold">console.groq.com/keys</a>),{' '}
+                      <strong>OpenRouter</strong> (<code className="text-slate-300">sk-or-...</code>), or <strong>OpenAI</strong> (<code className="text-slate-300">sk-...</code>).
                     </p>
+                    {aiServerStatus && (
+                      <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+                        {['gemini', 'groq', 'openrouter', 'openai'].map(p => (
+                          <span key={p} className={`px-2 py-0.5 rounded border ${
+                            aiServerStatus[p]?.configured
+                              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                              : 'bg-slate-900 border-slate-800 text-slate-500'
+                          }`}>
+                            {p.toUpperCase()}: {aiServerStatus[p]?.configured ? 'Server ✓' : 'Not set'}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     <div className="flex items-center gap-2">
                       <input
-                        type="password"
+                        type={showAiKeyPlain ? 'text' : 'password'}
                         value={aiGenApiKey}
                         onChange={e => {
                           const v = e.target.value;
@@ -6148,9 +6184,16 @@
                           localStorage.setItem('credgen_ai_api_key', v);
                           if (aiGenError) setAiGenError('');
                         }}
-                        placeholder="Paste Gemini Key (AIza...) or OpenAI Key (sk-...)"
+                        placeholder="Paste Gemini (AIza...), Groq (gsk_...), OpenRouter (sk-or-...), or OpenAI (sk-...)"
                         className="flex-1 p-2 rounded-xl form-input text-xs font-mono"
                       />
+                      <button
+                        type="button"
+                        onClick={() => setShowAiKeyPlain(!showAiKeyPlain)}
+                        className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-slate-300 text-xs hover:text-white cursor-pointer"
+                      >
+                        {showAiKeyPlain ? 'Hide' : 'Show'}
+                      </button>
                       {aiGenApiKey && (
                         <button
                           type="button"
@@ -6158,7 +6201,7 @@
                             setAiGenApiKey('');
                             localStorage.removeItem('credgen_ai_api_key');
                           }}
-                          className="px-2.5 py-1.5 rounded-xl bg-rose-950/60 border border-rose-800 text-rose-300 text-xs hover:bg-rose-900/60"
+                          className="px-2.5 py-1.5 rounded-xl bg-rose-950/60 border border-rose-800 text-rose-300 text-xs hover:bg-rose-900/60 cursor-pointer"
                         >
                           Clear
                         </button>
