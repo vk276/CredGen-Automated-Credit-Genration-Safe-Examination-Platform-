@@ -3004,6 +3004,29 @@
       const [forgotLoading, setForgotLoading] = useState(false);
       const [forgotTimer, setForgotTimer] = useState(0);
 
+      // In-Account Security & Password Management State (ALL roles: Admin, Faculty, Student)
+      const [secTab, setSecTab] = useState('current'); // 'current' | 'otp'
+      const [secInfo, setSecInfo] = useState(null);
+      const [secLoadingInfo, setSecLoadingInfo] = useState(false);
+      const [secCurrentPass, setSecCurrentPass] = useState('');
+      const [secShowCurrentPass, setSecShowCurrentPass] = useState(false);
+      const [secCurrentVerified, setSecCurrentVerified] = useState(false);
+      const [secVerifToken, setSecVerifToken] = useState('');
+      const [secNewPass, setSecNewPass] = useState('');
+      const [secConfirmPass, setSecConfirmPass] = useState('');
+      const [secShowNewPass, setSecShowNewPass] = useState(false);
+      const [secRevokeOthers, setSecRevokeOthers] = useState(true);
+      const [secOtpStep, setSecOtpStep] = useState('idle'); // 'idle' | 'sent' | 'verified'
+      const [secOtpDigits, setSecOtpDigits] = useState(['', '', '', '', '', '']);
+      const [secOtpResetToken, setSecOtpResetToken] = useState('');
+      const [secOtpTarget, setSecOtpTarget] = useState('');
+      const [secBusy, setSecBusy] = useState(false);
+      const [secError, setSecError] = useState('');
+      const [secSuccess, setSecSuccess] = useState('');
+      const [secTestEmailBusy, setSecTestEmailBusy] = useState(false);
+      const [secTestEmailResult, setSecTestEmailResult] = useState(null);
+      const [secBackupBusy, setSecBackupBusy] = useState(false);
+
       // Registration Form Data (Direct E-Commerce & University Portal Signup)
       const [regName, setRegName] = useState('');
       const [regEmail, setRegEmail] = useState('');
@@ -5047,31 +5070,386 @@
         return () => { if (interval) clearInterval(interval); };
       }, [forgotTimer]);
 
-      // Production Session Verification on Mount (GET /api/auth/me) & Data Sync
+      // Auth Token Helper (JWT + Refresh Session)
+      const getStoredAuthToken = () => {
+        try {
+          return localStorage.getItem('credgen_jwt') || localStorage.getItem('credgen_session_token') || '';
+        } catch (e) { return ''; }
+      };
+
+      const saveAuthTokens = (jwtOrToken, sessionToken) => {
+        try {
+          if (jwtOrToken) {
+            localStorage.setItem('credgen_jwt', jwtOrToken);
+            localStorage.setItem('credgen_session_token', jwtOrToken);
+          }
+          if (sessionToken) {
+            localStorage.setItem('credgen_refresh_token', sessionToken);
+          }
+        } catch (e) {}
+      };
+
+      const clearAuthStorage = () => {
+        try {
+          localStorage.removeItem('credgen_auth_user');
+          localStorage.removeItem('credgen_session_token');
+          localStorage.removeItem('credgen_jwt');
+          localStorage.removeItem('credgen_refresh_token');
+        } catch (e) {}
+      };
+
+      // Production Session Verification on Mount (GET /api/auth/me) with Seamless JWT Refresh
       React.useEffect(() => {
         loadUsers();
         loadRegRequests();
-        const token = localStorage.getItem('credgen_session_token');
+        const token = getStoredAuthToken();
+        const refreshTok = (() => { try { return localStorage.getItem('credgen_refresh_token') || ''; } catch (e) { return ''; } })();
         if (token) {
           fetch('/api/auth/me', {
             headers: { 'Authorization': `Bearer ${token}` }
           })
-          .then(res => res.json())
-          .then(data => {
-            if (data && (data.ok || data.success) && data.user) {
-              setCurrentUser(data.user);
-              try {
-                localStorage.setItem('credgen_auth_user', JSON.stringify(data.user));
-              } catch(e) {}
-            } else if (data && data.status === 401) {
-              localStorage.removeItem('credgen_session_token');
-              localStorage.removeItem('credgen_auth_user');
+          .then(async res => {
+            if (res.ok) {
+              const data = await res.json();
+              if (data && (data.ok || data.success) && data.user) {
+                setCurrentUser(data.user);
+                if (data.token) saveAuthTokens(data.token);
+                try { localStorage.setItem('credgen_auth_user', JSON.stringify(data.user)); } catch(e) {}
+              }
+            } else if (res.status === 401) {
+              // Attempt automatic refresh if refresh session token is available
+              if (refreshTok) {
+                try {
+                  const rfRes = await fetch('/api/auth/refresh', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ refresh_token: refreshTok })
+                  });
+                  if (rfRes.ok) {
+                    const rfData = await rfRes.json();
+                    if (rfData && rfData.success && rfData.token && rfData.user) {
+                      saveAuthTokens(rfData.token, refreshTok);
+                      setCurrentUser(rfData.user);
+                      localStorage.setItem('credgen_auth_user', JSON.stringify(rfData.user));
+                      return;
+                    }
+                  }
+                } catch (e) {}
+              }
+              clearAuthStorage();
               setCurrentUser(null);
             }
           })
           .catch(() => {});
         }
       }, []);
+
+      // Account Security & Password Management Handlers (ALL roles)
+      const loadAccountSecurity = async () => {
+        const token = getStoredAuthToken();
+        if (!token) return;
+        setSecLoadingInfo(true);
+        try {
+          const res = await fetch('/api/auth/account-security', {
+            headers: { 'Authorization': `Bearer ${token}` }
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (data && data.success) setSecInfo(data);
+          }
+        } catch (e) {}
+        setSecLoadingInfo(false);
+      };
+
+      const openAccountSecurity = () => {
+        setSecError('');
+        setSecSuccess('');
+        setSecCurrentPass('');
+        setSecCurrentVerified(false);
+        setSecVerifToken('');
+        setSecNewPass('');
+        setSecConfirmPass('');
+        setSecOtpStep('idle');
+        setSecOtpDigits(['', '', '', '', '', '']);
+        setSecOtpResetToken('');
+        setSecTestEmailResult(null);
+        setCurrentView('account_security');
+        loadAccountSecurity();
+      };
+
+      const handleVerifyCurrentPassword = async () => {
+        setSecError('');
+        setSecSuccess('');
+        if (!secCurrentPass.trim()) {
+          setSecError('Please enter your current password first.');
+          return;
+        }
+        setSecBusy(true);
+        try {
+          const res = await fetch('/api/auth/verify-current-password', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${getStoredAuthToken()}`
+            },
+            body: JSON.stringify({ current_password: secCurrentPass })
+          });
+          const data = await res.json().catch(() => ({}));
+          setSecBusy(false);
+          if (res.ok && data.verified) {
+            setSecCurrentVerified(true);
+            setSecVerifToken(data.verification_token || '');
+            setSecSuccess('Current password verified against the database. Enter your new password below.');
+            triggerToast('Password Verified', 'Current password matched database records.');
+          } else {
+            setSecCurrentVerified(false);
+            setSecVerifToken('');
+            setSecError(data.message || 'Current password does not match our records.');
+          }
+        } catch (e) {
+          setSecBusy(false);
+          setSecError('Network error while verifying password. Please try again.');
+        }
+      };
+
+      const handleSecSendOtp = async () => {
+        setSecError('');
+        setSecSuccess('');
+        const targetEmail = (currentUser && currentUser.email) || '';
+        if (!targetEmail) {
+          setSecError('No registered email address found on your account.');
+          return;
+        }
+        setSecBusy(true);
+        try {
+          const res = await fetch('/api/auth/send-otp', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ identifier: targetEmail, channel: 'EMAIL', purpose: 'CHANGE_PASSWORD' })
+          });
+          const data = await res.json().catch(() => ({}));
+          setSecBusy(false);
+          if (res.ok && (data.ok || data.success)) {
+            setSecOtpStep('sent');
+            setSecOtpTarget(data.target || targetEmail);
+            setSecOtpDigits(['', '', '', '', '', '']);
+            setSecSuccess(`6-digit verification code sent to ${data.target || targetEmail}. Check your email inbox.`);
+            triggerToast('OTP Sent', `Verification code sent to ${data.target || targetEmail}.`);
+          } else {
+            setSecError(data.message || 'Failed to send verification OTP email.');
+          }
+        } catch (e) {
+          setSecBusy(false);
+          setSecError('Network error while dispatching OTP email.');
+        }
+      };
+
+      const handleSecVerifyOtp = async () => {
+        setSecError('');
+        setSecSuccess('');
+        const code = secOtpDigits.join('').trim();
+        if (code.length !== 6) {
+          setSecError('Please enter the complete 6-digit verification code.');
+          return;
+        }
+        setSecBusy(true);
+        try {
+          const res = await fetch('/api/auth/verify-otp', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ identifier: currentUser.email, otp_code: code, purpose: 'CHANGE_PASSWORD' })
+          });
+          const data = await res.json().catch(() => ({}));
+          setSecBusy(false);
+          if (res.ok && (data.ok || data.success) && data.reset_token) {
+            setSecOtpResetToken(data.reset_token);
+            setSecOtpStep('verified');
+            setSecSuccess('Email OTP verified! Set your new password below and save to database.');
+            triggerToast('OTP Verified', 'Identity confirmed. Enter your new password.');
+          } else {
+            setSecError(data.message || 'Invalid or expired verification code.');
+          }
+        } catch (e) {
+          setSecBusy(false);
+          setSecError('Network error while verifying OTP.');
+        }
+      };
+
+      const handleChangePasswordSubmit = async (e) => {
+        if (e && e.preventDefault) e.preventDefault();
+        setSecError('');
+        setSecSuccess('');
+
+        if (!secNewPass || secNewPass.length < 8) {
+          setSecError('New password must be at least 8 characters long.');
+          return;
+        }
+        if (secNewPass !== secConfirmPass) {
+          setSecError('New password and confirmation do not match.');
+          return;
+        }
+
+        const payload = {
+          new_password: secNewPass,
+          revoke_other_sessions: secRevokeOthers
+        };
+        if (secTab === 'current') {
+          if (secVerifToken) {
+            payload.verification_token = secVerifToken;
+          } else if (secCurrentPass) {
+            payload.current_password = secCurrentPass;
+          } else {
+            setSecError('Please enter and verify your current password first.');
+            return;
+          }
+        } else {
+          if (!secOtpResetToken) {
+            setSecError('Please send and verify the Email OTP first.');
+            return;
+          }
+          payload.reset_token = secOtpResetToken;
+        }
+
+        setSecBusy(true);
+        try {
+          const res = await fetch('/api/auth/change-password', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${getStoredAuthToken()}`
+            },
+            body: JSON.stringify(payload)
+          });
+          const data = await res.json().catch(() => ({}));
+          setSecBusy(false);
+          if (res.ok && (data.ok || data.success)) {
+            if (data.token) saveAuthTokens(data.token, data.session_token);
+            setSecCurrentPass('');
+            setSecCurrentVerified(false);
+            setSecVerifToken('');
+            setSecNewPass('');
+            setSecConfirmPass('');
+            setSecOtpStep('idle');
+            setSecOtpDigits(['', '', '', '', '', '']);
+            setSecOtpResetToken('');
+            setSecSuccess(data.message || 'Password updated and saved securely in the database!');
+            triggerToast('Password Updated', 'Saved securely with PBKDF2-SHA256 hashing.');
+            if (window.confetti) window.confetti({ particleCount: 90, spread: 70 });
+            loadAccountSecurity();
+          } else {
+            setSecError(data.message || 'Could not update password. Please check verification and try again.');
+          }
+        } catch (e) {
+          setSecBusy(false);
+          setSecError('Network error while saving new password to database.');
+        }
+      };
+
+      const handleRevokeOtherSessions = async () => {
+        setSecBusy(true);
+        setSecError('');
+        setSecSuccess('');
+        try {
+          const keepSess = localStorage.getItem('credgen_refresh_token') || '';
+          const res = await fetch('/api/auth/revoke-sessions', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${getStoredAuthToken()}`
+            },
+            body: JSON.stringify({ keep_session_token: keepSess })
+          });
+          const data = await res.json().catch(() => ({}));
+          setSecBusy(false);
+          if (res.ok && data.success) {
+            setSecSuccess(data.message || 'Other sessions signed out.');
+            triggerToast('Sessions Cleared', data.message || 'Other devices signed out.');
+            loadAccountSecurity();
+          } else {
+            setSecError(data.message || 'Failed to revoke sessions.');
+          }
+        } catch (e) {
+          setSecBusy(false);
+          setSecError('Network error while revoking sessions.');
+        }
+      };
+
+      const handleAdminTestEmail = async () => {
+        setSecTestEmailBusy(true);
+        setSecTestEmailResult(null);
+        try {
+          const res = await fetch('/api/auth/email-test', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${getStoredAuthToken()}`
+            },
+            body: JSON.stringify({ email: currentUser?.email })
+          });
+          const data = await res.json().catch(() => ({}));
+          setSecTestEmailResult({ ok: res.ok && data.success, message: data.message || 'Unknown response' });
+          loadAccountSecurity();
+        } catch (e) {
+          setSecTestEmailResult({ ok: false, message: 'Network error while testing email delivery.' });
+        }
+        setSecTestEmailBusy(false);
+      };
+
+      const handleAdminExportBackup = async () => {
+        setSecBackupBusy(true);
+        try {
+          const res = await fetch('/api/admin/db-backup', {
+            headers: { 'Authorization': `Bearer ${getStoredAuthToken()}` }
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.success && data.backup) {
+            const blob = new Blob([JSON.stringify(data.backup, null, 2)], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `credgen-backup-${new Date().toISOString().slice(0,10)}.json`;
+            a.click();
+            URL.revokeObjectURL(url);
+            triggerToast('Backup Exported', 'Database backup downloaded as JSON.');
+          } else {
+            triggerToast('Backup Failed', data.message || 'Could not export backup.');
+          }
+        } catch (e) {
+          triggerToast('Backup Error', 'Network error while exporting database.');
+        }
+        setSecBackupBusy(false);
+      };
+
+      const handleAdminRestoreBackup = async (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        setSecBackupBusy(true);
+        try {
+          const text = await file.text();
+          const parsed = JSON.parse(text);
+          const res = await fetch('/api/admin/db-restore', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${getStoredAuthToken()}`
+            },
+            body: JSON.stringify({ backup: parsed })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.success) {
+            triggerToast('Backup Restored', 'Database records restored successfully.');
+            setSecSuccess('Database backup restored successfully!');
+            loadUsers();
+            loadRegRequests();
+          } else {
+            setSecError(data.message || 'Backup restore failed.');
+          }
+        } catch (err) {
+          setSecError('Invalid backup JSON file.');
+        }
+        e.target.value = '';
+        setSecBackupBusy(false);
+      };
 
       // Production Forgot Password Handlers
       const handleSendForgotOtp = async (e) => {
@@ -5095,15 +5473,9 @@
           if (res.ok && (data.ok || data.success)) {
             setForgotMaskedTarget(data.target || ident);
             setForgotTimer(60);
-            if (data.emergency_otp) {
-              const digits = String(data.emergency_otp).split('').slice(0, 6);
-              setForgotOtpDigits(digits);
-              triggerToast('Code Verified & Ready', `Verification Code: ${data.emergency_otp} (Auto-filled: Render firewall blocked raw SMTP port).`);
-            } else {
-              setForgotOtpDigits(['', '', '', '', '', '']);
-              triggerToast('Security OTP Dispatched', `A 6-digit verification code has been dispatched to ${data.target || ident}. Please check your external inbox.`);
-            }
+            setForgotOtpDigits(['', '', '', '', '', '']);
             setAuthFlowStep('forgot_step2');
+            triggerToast('Security OTP Dispatched', `A 6-digit verification code has been dispatched to ${data.target || ident}. Please check your Gmail.`);
           } else {
             setAuthError((data.error || data.message) || 'Failed to dispatch verification code. Please check your identifier.');
           }
@@ -5180,18 +5552,7 @@
           }
         } catch (err) {
           setForgotLoading(false);
-          // Offline fallback
-          const updated = users.map(u => {
-            const match = (u.email || '').toLowerCase() === forgotIdentifier.toLowerCase() ||
-                          (u.phone || '').replace(/\s+/g, '') === forgotIdentifier.replace(/\s+/g, '') ||
-                          (u.rollNo || '').toLowerCase() === forgotIdentifier.toLowerCase() ||
-                          (u.facultyId || '').toLowerCase() === forgotIdentifier.toLowerCase();
-            if (match) return { ...u, password: forgotNewPass };
-            return u;
-          });
-          setUsers(updated);
-          setAuthFlowStep('forgot_success');
-          triggerToast('Password Updated', 'Password updated locally in offline mode.');
+          setAuthError('Unable to reach the authentication server to update your password. Please wait a moment and try again.');
         }
       };
 
@@ -5258,12 +5619,10 @@
               setCurrentUser(user);
               try {
                 localStorage.setItem('credgen_auth_user', JSON.stringify(user));
-                if (data.token) {
-                  localStorage.setItem('credgen_session_token', data.token);
-                }
+                if (data.token) saveAuthTokens(data.token, data.session_token);
               } catch (err) {}
               setCurrentView('dashboard');
-              triggerToast('Authentication Successful', `Welcome, ${user.name}. Verified session active.`);
+              triggerToast('Authentication Successful', `Welcome, ${user.name}. Verified JWT session active.`);
               return;
             } else {
               setAuthError((data.error || data.message) || 'Authentication failed. Please verify credentials.');
@@ -5278,72 +5637,33 @@
             return;
           }
 
-          throw new Error('Backend API unavailable, using resilient client verification');
-        } catch (netErr) {
-          // Resilient client verification fallback (active during server sleep, static hosting, or cold-start)
-          const identClean = ident.toLowerCase().trim();
-          const defaultPasswords = {
-            'usr_admin_vivek': 'Vivek@Admin2026#',
-            'usr_teacher_1': 'Teacher@2026#',
-            'usr_student_rahul': 'Student@2026#'
-          };
-
-          const matchedUser = (users || []).find(u => {
-            const isVivekAlias = u.id === 'usr_admin_vivek' && (
-              identClean === 'vivek.admin@credgen.mmdu.ac.in' ||
-              identClean === 'vr5655881@gmail.com' ||
-              identClean === '11242634' ||
-              identClean === '7281041275' ||
-              identClean === 'vivek'
-            );
-            const mEmail = (u.email || '').toLowerCase() === identClean;
-            const mPhone = (u.phone || '').replace(/\D/g, '') === ident.replace(/\D/g, '');
-            const mRoll = (u.rollNo || u.roll_no || '').toLowerCase() === identClean;
-            const mFaculty = (u.facultyId || u.faculty_id || '').toLowerCase() === identClean;
-            const mId = (u.id || '').toLowerCase() === identClean;
-            const roleMatches = !authRole || u.role === authRole;
-            return (isVivekAlias || mEmail || mPhone || mRoll || mFaculty || mId) && roleMatches;
-          });
-
-          if (matchedUser) {
-            const expectedPass = defaultPasswords[matchedUser.id] || matchedUser.password;
-            if (rawPass === expectedPass || (matchedUser.password && rawPass === matchedUser.password)) {
-              setAuthLoading(false);
-              setCurrentUser(matchedUser);
-              try {
-                localStorage.setItem('credgen_auth_user', JSON.stringify(matchedUser));
-              } catch (err) {}
-              setCurrentView('dashboard');
-              triggerToast('Signed In', `Welcome, ${matchedUser.name}. Verified offline workspace active.`);
-              return;
-            } else {
-              setAuthLoading(false);
-              setAuthError(`Incorrect password entered for ${matchedUser.name}. Please re-check your credentials.`);
-              return;
-            }
-          }
-
+          const data = await res.json().catch(() => ({}));
           setAuthLoading(false);
-          setAuthError('Authentication failed. No active account found matching your identifier and role.');
+          setAuthError((data.error || data.message) || `Authentication server returned HTTP ${res.status}. Please try again.`);
+        } catch (netErr) {
+          setAuthLoading(false);
+          setAuthError('Unable to reach the CredGen authentication server (it may be waking up on Render). Please wait 10–15 seconds and click Sign In again.');
         }
       };
 
       const handleLogout = async () => {
-        const token = localStorage.getItem('credgen_session_token');
-        if (token) {
+        const token = getStoredAuthToken();
+        const refreshTok = (() => { try { return localStorage.getItem('credgen_refresh_token') || ''; } catch (e) { return ''; } })();
+        if (token || refreshTok) {
           try {
             await fetch('/api/auth/logout', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ token })
+              headers: {
+                'Content-Type': 'application/json',
+                ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+              },
+              body: JSON.stringify({ token: refreshTok || token, session_token: refreshTok })
             });
           } catch (e) {}
         }
         setCurrentUser(null);
-        try {
-          localStorage.removeItem('credgen_auth_user');
-          localStorage.removeItem('credgen_session_token');
-        } catch (err) {}
+        setSecInfo(null);
+        clearAuthStorage();
         setCurrentView('landing');
         triggerToast('Session Locked', 'Signed out safely. Returned to CredGen homepage.');
       };
@@ -5410,54 +5730,19 @@
               setCurrentUser(user);
               try {
                 localStorage.setItem('credgen_auth_user', JSON.stringify(user));
-                if (data.token) {
-                  localStorage.setItem('credgen_session_token', data.token);
-                }
+                if (data.token) saveAuthTokens(data.token, data.session_token);
               } catch (err) {}
               setCurrentView('dashboard');
-              triggerToast('Account Registered Successfully', `Welcome to CredGen, ${user.name}. Student account is active.`);
+              triggerToast('Account Registered Successfully', `Welcome to CredGen, ${user.name}. Student account saved to database.`);
               if (window.confetti) window.confetti({ particleCount: 140, spread: 80 });
             }
           } else {
             setAuthError((data.error || data.message) || 'Registration failed. Please verify credentials.');
           }
         } catch (err) {
-          // Resilient registration fallback when server is cold-starting or offline
-          const newUserId = `usr_${authRole.toLowerCase()}_${Date.now()}`;
-          const fallbackUser = {
-            id: newUserId,
-            name: regName.trim(),
-            email: regEmail.trim().toLowerCase(),
-            phone: regPhone.trim(),
-            password: regPass.trim(),
-            role: authRole,
-            department: 'Computer Science & Engineering',
-            institution: 'Maharishi Markandeshwar (Deemed to be University), Mullana',
-            rollNo: authRole === 'STUDENT' ? (regRollOrId.trim() || '11242699') : undefined,
-            facultyId: authRole === 'TEACHER' ? (regRollOrId.trim() || 'MMEC-FAC-99') : undefined,
-            status: authRole === 'STUDENT' ? 'ACTIVE' : 'PENDING'
-          };
-          setUsers(prev => [fallbackUser, ...(prev || [])]);
+          // NEVER create fake client-only ghost accounts that disappear later!
           setAuthLoading(false);
-
-          if (authRole === 'STUDENT') {
-            setCurrentUser(fallbackUser);
-            try {
-              localStorage.setItem('credgen_auth_user', JSON.stringify(fallbackUser));
-            } catch (e) {}
-            setCurrentView('dashboard');
-            triggerToast('Account Registered', `Welcome to CredGen, ${fallbackUser.name}. Student workspace active.`);
-            if (window.confetti) window.confetti({ particleCount: 140, spread: 80 });
-          } else {
-            setPendingSubmissionNotice({
-              role: authRole,
-              name: fallbackUser.name,
-              email: fallbackUser.email,
-              message: 'Your institutional registration has been recorded and submitted for administrator verification.'
-            });
-            setAuthFlowStep('reg_pending_notice');
-            triggerToast('Application Submitted', 'Recorded in system.');
-          }
+          setAuthError('Unable to reach the CredGen database server (it may be waking up on Render). Please wait 10–15 seconds and click Complete Registration again so your account is saved permanently.');
         }
       };
 
@@ -6943,21 +7228,24 @@
                 {currentUser ? (
                   <div className="flex items-center gap-2 pl-2 border-l border-slate-800">
                     
-                    {/* Active User Role Badge Pill */}
-                    <div
-                      className={`flex items-center gap-2 px-3.5 py-1.5 rounded-xl border text-xs font-bold transition-all shadow-md ${
+                    {/* Active User Role Badge Pill (click to open Security & Password) */}
+                    <button
+                      type="button"
+                      onClick={openAccountSecurity}
+                      className={`flex items-center gap-2 px-3.5 py-1.5 rounded-xl border text-xs font-bold transition-all shadow-md cursor-pointer hover:scale-[1.02] ${
                         currentUser.role === 'ADMIN'
                           ? 'bg-gradient-to-r from-rose-950/50 via-slate-900 to-amber-950/40 text-amber-300 border-amber-500/40 shadow-glow-amber'
                           : (currentUser.role === 'TEACHER' || currentUser.role === 'FACULTY')
                           ? 'bg-gradient-to-r from-indigo-950/50 via-slate-900 to-purple-950/40 text-purple-300 border-purple-500/40 shadow-glow-purple'
                           : 'bg-gradient-to-r from-emerald-950/50 via-slate-900 to-cyan-950/40 text-emerald-300 border-emerald-500/40 shadow-glow-emerald'
                       }`}
+                      title="Open Account Security & Password Settings"
                     >
                       <UserAvatar user={currentUser} className="w-6 h-6 text-[10px] font-black" />
                       <span className="hidden md:inline">
                         {currentUser.name} ({currentUser.role === 'ADMIN' ? 'Admin' : (currentUser.role === 'TEACHER' || currentUser.role === 'FACULTY') ? 'Faculty' : 'Student'})
                       </span>
-                    </div>
+                    </button>
 
                     <button
                       type="button"
@@ -7564,11 +7852,6 @@
                           {forgotMaskedTarget}
                         </p>
                       )}
-                      {forgotOtpDigits.join('').length === 6 && (
-                        <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px] font-mono mt-1">
-                          Verification Code: <span className="font-bold text-white tracking-widest">{forgotOtpDigits.join('')}</span>
-                        </div>
-                      )}
                     </div>
 
                     <div className="flex justify-between gap-1.5 py-1">
@@ -7996,6 +8279,10 @@
                           <span className="text-amber-400"><Icons.Award /></span>
                           <span>UGC CBCS Policies</span>
                         </button>
+                        <button onClick={openAccountSecurity} className={`w-full text-left px-3 py-2.5 rounded-xl transition-all flex items-center gap-2.5 ${currentView === 'account_security' ? 'bg-emerald-600/20 text-emerald-200 border border-emerald-500/40 shadow-glow-emerald font-bold' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/80'}`}>
+                          <span className="text-emerald-400"><Icons.Key /></span>
+                          <span>Security & Password</span>
+                        </button>
                       </>
                     )}
 
@@ -8045,6 +8332,10 @@
                           <span className="text-purple-400"><Icons.MessageSquare /></span>
                           <span>Faculty Request / Feedback</span>
                         </button>
+                        <button onClick={openAccountSecurity} className={`w-full text-left px-3 py-2.5 rounded-xl transition-all flex items-center gap-2.5 ${currentView === 'account_security' ? 'bg-emerald-600/20 text-emerald-200 border border-emerald-500/40 shadow-glow-emerald font-bold' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/80'}`}>
+                          <span className="text-emerald-400"><Icons.Key /></span>
+                          <span>Security & Password</span>
+                        </button>
                       </>
                     )}
 
@@ -8072,6 +8363,10 @@
                         <button onClick={() => { setFeedbackModalRole('STUDENT'); setQuickFeedbackForm({ type: 'RE_EVALUATION', category: 'MARKSHEET', subject: '', message: '', priority: 'HIGH' }); setShowFeedbackModal(true); }} className="w-full text-left px-3 py-2.5 rounded-xl transition-all flex items-center gap-2.5 text-slate-400 hover:text-slate-200 hover:bg-slate-900/80">
                           <span className="text-emerald-400"><Icons.MessageSquare /></span>
                           <span>Grievance / Re-evaluation</span>
+                        </button>
+                        <button onClick={openAccountSecurity} className={`w-full text-left px-3 py-2.5 rounded-xl transition-all flex items-center gap-2.5 ${currentView === 'account_security' ? 'bg-emerald-600/20 text-emerald-200 border border-emerald-500/40 shadow-glow-emerald font-bold' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/80'}`}>
+                          <span className="text-emerald-400"><Icons.Key /></span>
+                          <span>Security & Password</span>
                         </button>
                       </>
                     )}
@@ -8140,6 +8435,15 @@
 
                         {/* Action Buttons */}
                         <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={openAccountSecurity}
+                            className="px-3.5 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 text-xs font-bold border border-emerald-500/40 cursor-pointer flex items-center gap-1.5 transition-all"
+                          >
+                            <Icons.Key />
+                            <span>Security & Password</span>
+                          </button>
+
                           <label className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-300 text-xs font-semibold border border-slate-700/80 cursor-pointer flex items-center gap-1.5 transition-all">
                             <Icons.Camera />
                             <span>{currentUser.avatar ? 'Change Photo' : 'Upload Photo'}</span>
@@ -8315,6 +8619,434 @@
                         ))}
                       </div>
                     </div>
+                  </div>
+                )}
+
+                {/* ACCOUNT SECURITY & PASSWORD MANAGEMENT MODULE (ALL ROLES: ADMIN, FACULTY, STUDENT) */}
+                {currentView === 'account_security' && (
+                  <div className="space-y-6 animate-in fade-in duration-300 max-w-4xl">
+                    {/* Module Header */}
+                    <div className="glass-panel p-6 rounded-2xl border border-indigo-500/30 shadow-xl space-y-4">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                        <div className="flex items-center gap-3.5">
+                          <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-emerald-500/20 to-indigo-500/20 border border-emerald-500/40 flex items-center justify-center text-emerald-300">
+                            <Icons.ShieldCheck />
+                          </div>
+                          <div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <h1 className="text-xl font-bold text-slate-100 font-display">Account Security & Password</h1>
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                                {currentUser.role === 'ADMIN' ? 'ADMIN' : (currentUser.role === 'TEACHER' || currentUser.role === 'FACULTY') ? 'FACULTY' : 'STUDENT'}
+                              </span>
+                            </div>
+                            <p className="text-xs text-slate-400 mt-0.5">
+                              Verify your current password, change your credentials securely, and manage active sessions.
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={loadAccountSecurity}
+                          disabled={secLoadingInfo}
+                          className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-slate-300 font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer"
+                        >
+                          <Icons.RotateCcw />
+                          <span>{secLoadingInfo ? 'Refreshing...' : 'Refresh Status'}</span>
+                        </button>
+                      </div>
+
+                      {/* Security Summary Cards */}
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs pt-2 border-t border-slate-800">
+                        <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-800">
+                          <div className="text-[10px] font-mono uppercase text-slate-500">Registered Account</div>
+                          <div className="font-semibold text-slate-100 mt-1 truncate">{currentUser.email}</div>
+                          <div className="text-[10px] text-slate-400 font-mono mt-0.5">
+                            {currentUser.roll_no || currentUser.rollNo ? `Roll: ${currentUser.roll_no || currentUser.rollNo}` : (currentUser.faculty_id || currentUser.facultyId ? `Faculty ID: ${currentUser.faculty_id || currentUser.facultyId}` : `ID: ${currentUser.id}`)}
+                          </div>
+                        </div>
+                        <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-800">
+                          <div className="text-[10px] font-mono uppercase text-slate-500">Password Protection</div>
+                          <div className="font-semibold text-emerald-300 mt-1 flex items-center gap-1.5">
+                            <Icons.Lock />
+                            <span>{secInfo?.password_security?.algorithm || 'PBKDF2-HMAC-SHA256'}</span>
+                          </div>
+                          <div className="text-[10px] text-slate-400 font-mono mt-0.5">
+                            Last updated: {secInfo?.password_security?.password_updated_at || 'Active'}
+                          </div>
+                        </div>
+                        <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-800">
+                          <div className="text-[10px] font-mono uppercase text-slate-500">Active Sessions</div>
+                          <div className="font-semibold text-indigo-300 mt-1">
+                            {secInfo ? `${secInfo.active_sessions_count} signed-in device(s)` : 'JWT Session Active'}
+                          </div>
+                          <div className="text-[10px] text-slate-400 font-mono mt-0.5">
+                            Email verified: {(secInfo?.user?.email_verified ?? true) ? 'Yes' : 'No'}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="p-3 rounded-xl bg-indigo-950/30 border border-indigo-500/25 text-[11px] text-slate-300 leading-relaxed flex items-start gap-2.5">
+                        <span className="text-indigo-400 shrink-0 mt-0.5"><Icons.Shield /></span>
+                        <span>
+                          <strong>Security Note:</strong> Saved passwords are encrypted with irreversible <strong>PBKDF2-HMAC-SHA256 (100,000 rounds)</strong> so neither CredGen nor any administrator can view your saved password in plaintext. Use the <strong>Show/Hide toggle</strong> and <strong>Verify Current Password</strong> below to confirm your password directly against the database, or use <strong>Email OTP</strong> if you forgot it.
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Change Password Card */}
+                    <div className="glass-panel p-6 rounded-2xl border border-slate-800 shadow-xl space-y-4">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
+                        <h2 className="text-base font-bold text-slate-100 font-display flex items-center gap-2">
+                          <Icons.Key />
+                          <span>Verify & Change Password</span>
+                        </h2>
+                        <div className="flex bg-slate-900 border border-slate-800 p-1 rounded-xl text-xs font-semibold">
+                          <button
+                            type="button"
+                            onClick={() => { setSecTab('current'); setSecError(''); setSecSuccess(''); }}
+                            className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer ${secTab === 'current' ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'}`}
+                          >
+                            Current Password
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => { setSecTab('otp'); setSecError(''); setSecSuccess(''); }}
+                            className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer ${secTab === 'otp' ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'}`}
+                          >
+                            Email OTP
+                          </button>
+                        </div>
+                      </div>
+
+                      {secError && (
+                        <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs font-medium leading-relaxed">
+                          {secError}
+                        </div>
+                      )}
+                      {secSuccess && (
+                        <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs font-medium leading-relaxed">
+                          {secSuccess}
+                        </div>
+                      )}
+
+                      <form onSubmit={handleChangePasswordSubmit} className="space-y-4 text-xs">
+                        {secTab === 'current' ? (
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between">
+                              <label className="font-semibold text-slate-200">Current Password</label>
+                              <button
+                                type="button"
+                                onClick={() => setSecShowCurrentPass(!secShowCurrentPass)}
+                                className="text-[11px] text-brand-400 hover:text-brand-300 cursor-pointer"
+                              >
+                                {secShowCurrentPass ? 'Hide Password' : 'Show Password'}
+                              </button>
+                            </div>
+                            <div className="flex flex-col sm:flex-row gap-2">
+                              <input
+                                type={secShowCurrentPass ? 'text' : 'password'}
+                                value={secCurrentPass}
+                                onChange={e => {
+                                  setSecCurrentPass(e.target.value);
+                                  if (secCurrentVerified) {
+                                    setSecCurrentVerified(false);
+                                    setSecVerifToken('');
+                                  }
+                                }}
+                                placeholder="Enter your current saved password"
+                                className="flex-1 p-2.5 rounded-xl form-input"
+                              />
+                              <button
+                                type="button"
+                                disabled={secBusy || !secCurrentPass.trim()}
+                                onClick={handleVerifyCurrentPassword}
+                                className={`px-4 py-2.5 rounded-xl font-bold border transition-all shrink-0 cursor-pointer disabled:opacity-50 ${
+                                  secCurrentVerified
+                                    ? 'bg-emerald-600/20 border-emerald-500/50 text-emerald-300'
+                                    : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-100'
+                                }`}
+                              >
+                                {secCurrentVerified ? 'Verified ✓' : 'Verify Password'}
+                              </button>
+                            </div>
+                            {secCurrentVerified && (
+                              <p className="text-[11px] text-emerald-400 font-medium">
+                                Current password matched your database record. Set your new password below.
+                              </p>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="space-y-3">
+                            <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                              <div>
+                                <div className="font-semibold text-slate-200">Registered Email Verification</div>
+                                <div className="text-[11px] text-slate-400 font-mono mt-0.5">{currentUser.email}</div>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={secBusy}
+                                onClick={handleSecSendOtp}
+                                className="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-500 disabled:opacity-50 text-white font-semibold shrink-0 cursor-pointer flex items-center gap-1.5"
+                              >
+                                <Icons.Send />
+                                <span>{secOtpStep === 'idle' ? 'Send OTP to Email' : 'Resend OTP'}</span>
+                              </button>
+                            </div>
+
+                            {secOtpStep === 'sent' && (
+                              <div className="space-y-2.5">
+                                <label className="font-semibold text-slate-200 block">Enter 6-digit OTP sent to {secOtpTarget || currentUser.email}</label>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {[0, 1, 2, 3, 4, 5].map(i => (
+                                    <input
+                                      key={i}
+                                      type="text"
+                                      maxLength={1}
+                                      value={secOtpDigits[i]}
+                                      onChange={e => {
+                                        const val = e.target.value.replace(/[^0-9]/g, '');
+                                        const copy = [...secOtpDigits];
+                                        copy[i] = val;
+                                        setSecOtpDigits(copy);
+                                        if (val && e.target.nextElementSibling) e.target.nextElementSibling.focus();
+                                      }}
+                                      onKeyDown={e => {
+                                        if (e.key === 'Backspace' && !secOtpDigits[i] && e.target.previousElementSibling) {
+                                          e.target.previousElementSibling.focus();
+                                        }
+                                      }}
+                                      onPaste={e => {
+                                        e.preventDefault();
+                                        const pasted = e.clipboardData.getData('text').replace(/[^0-9]/g, '').slice(0, 6);
+                                        if (pasted) {
+                                          const arr = ['', '', '', '', '', ''];
+                                          pasted.split('').forEach((d, idx) => { arr[idx] = d; });
+                                          setSecOtpDigits(arr);
+                                        }
+                                      }}
+                                      className="w-11 h-11 text-center font-mono font-bold text-lg rounded-xl form-input bg-slate-900 border-slate-700 text-white"
+                                    />
+                                  ))}
+                                  <button
+                                    type="button"
+                                    disabled={secBusy || secOtpDigits.join('').length !== 6}
+                                    onClick={handleSecVerifyOtp}
+                                    className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold cursor-pointer"
+                                  >
+                                    Verify OTP
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                            {secOtpStep === 'verified' && (
+                              <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 font-semibold">
+                                Email OTP verified! You can now save your new password below.
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-800">
+                          <div>
+                            <div className="flex items-center justify-between mb-1">
+                              <label className="font-semibold text-slate-200">New Password</label>
+                              <button
+                                type="button"
+                                onClick={() => setSecShowNewPass(!secShowNewPass)}
+                                className="text-[11px] text-brand-400 hover:text-brand-300 cursor-pointer"
+                              >
+                                {secShowNewPass ? 'Hide' : 'Show'}
+                              </button>
+                            </div>
+                            <input
+                              type={secShowNewPass ? 'text' : 'password'}
+                              required
+                              minLength={8}
+                              value={secNewPass}
+                              onChange={e => setSecNewPass(e.target.value)}
+                              placeholder="Minimum 8 characters"
+                              className="w-full p-2.5 rounded-xl form-input"
+                            />
+                            <div className="mt-1.5 flex items-center justify-between text-[10px]">
+                              <span className="text-slate-500">Strength</span>
+                              <span className={`font-bold font-mono ${
+                                secNewPass.length === 0 ? 'text-slate-500' :
+                                secNewPass.length < 8 ? 'text-rose-400' :
+                                /[A-Z]/.test(secNewPass) && /[0-9]/.test(secNewPass) && /[^A-Za-z0-9]/.test(secNewPass) ? 'text-emerald-400' : 'text-amber-400'
+                              }`}>
+                                {secNewPass.length === 0 ? 'None' :
+                                 secNewPass.length < 8 ? 'Too Short (< 8)' :
+                                 /[A-Z]/.test(secNewPass) && /[0-9]/.test(secNewPass) && /[^A-Za-z0-9]/.test(secNewPass) ? 'Strong' : 'Moderate'}
+                              </span>
+                            </div>
+                          </div>
+                          <div>
+                            <label className="font-semibold text-slate-200 block mb-1">Confirm New Password</label>
+                            <input
+                              type={secShowNewPass ? 'text' : 'password'}
+                              required
+                              value={secConfirmPass}
+                              onChange={e => setSecConfirmPass(e.target.value)}
+                              placeholder="Re-enter new password"
+                              className="w-full p-2.5 rounded-xl form-input"
+                            />
+                            {secConfirmPass && (
+                              <div className={`mt-1.5 text-[10px] font-semibold ${secNewPass === secConfirmPass ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                {secNewPass === secConfirmPass ? 'Passwords match' : 'Passwords do not match'}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={secRevokeOthers}
+                            onChange={e => setSecRevokeOthers(e.target.checked)}
+                            className="rounded border-slate-700 bg-slate-900"
+                          />
+                          <span>Sign out all other devices/sessions after changing password (Recommended)</span>
+                        </label>
+
+                        <button
+                          type="submit"
+                          disabled={secBusy || (secTab === 'otp' && secOtpStep !== 'verified')}
+                          className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-indigo-600 hover:from-emerald-500 hover:to-indigo-500 disabled:opacity-50 text-white font-bold shadow-glow-brand flex items-center justify-center gap-2 transition-all cursor-pointer"
+                        >
+                          <Icons.ShieldCheck />
+                          <span>{secBusy ? 'Saving to Database...' : 'Save New Password to Database'}</span>
+                        </button>
+                      </form>
+                    </div>
+
+                    {/* Active Sessions Panel */}
+                    <div className="glass-panel p-6 rounded-2xl border border-slate-800 space-y-4 text-xs">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-100">Active Signed-In Sessions</h3>
+                          <p className="text-[11px] text-slate-400">Devices holding a valid refresh session token for this account.</p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={secBusy}
+                          onClick={handleRevokeOtherSessions}
+                          className="px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 font-semibold cursor-pointer shrink-0"
+                        >
+                          Sign Out Other Devices
+                        </button>
+                      </div>
+                      <div className="space-y-2">
+                        {(secInfo?.active_sessions || []).length === 0 ? (
+                          <p className="text-slate-400 text-[11px]">No additional active session rows found (current JWT session active).</p>
+                        ) : (
+                          secInfo.active_sessions.map((s, idx) => (
+                            <div key={idx} className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="font-mono text-slate-200 truncate">{s.user_agent}</div>
+                                <div className="text-[10px] text-slate-400 font-mono mt-0.5">
+                                  Session {s.id} • IP: {s.ip_address} • Created: {s.created_at}
+                                </div>
+                              </div>
+                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-mono shrink-0">
+                                Expires {s.expires_at}
+                              </span>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+
+                    {/* ADMIN-ONLY: Email Delivery & Database Persistence Diagnostics */}
+                    {(currentUser.role === 'ADMIN' || currentUser.role === 'ADMINISTRATOR') && (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                        {/* Email OTP Delivery Status */}
+                        <div className="glass-panel p-5 rounded-2xl border border-indigo-500/30 space-y-3">
+                          <div className="flex items-center justify-between">
+                            <h3 className="text-sm font-bold text-slate-100 flex items-center gap-2">
+                              <Icons.Mail />
+                              <span>OTP Email Delivery</span>
+                            </h3>
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold border ${
+                              secInfo?.email_delivery?.ready
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                : 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                            }`}>
+                              {secInfo?.email_delivery?.active_channel || 'CHECKING'}
+                            </span>
+                          </div>
+                          {secInfo?.email_delivery?.setup_hint && (
+                            <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-[11px] leading-relaxed">
+                              {secInfo.email_delivery.setup_hint}
+                            </div>
+                          )}
+                          <div className="text-[11px] text-slate-400 space-y-1 font-mono">
+                            <div>Brevo HTTPS API: {secInfo?.email_delivery?.brevo_configured ? 'Configured ✓' : 'Not set'}</div>
+                            <div>Resend HTTPS API: {secInfo?.email_delivery?.resend_configured ? 'Configured ✓' : 'Not set'}</div>
+                            <div>Gmail Webhook: {secInfo?.email_delivery?.gmail_webhook_configured ? 'Configured ✓' : 'Not set'}</div>
+                            <div>SMTP Fallback: {secInfo?.email_delivery?.smtp_configured ? 'Configured' : 'Not set'}</div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={secTestEmailBusy}
+                            onClick={handleAdminTestEmail}
+                            className="w-full py-2 rounded-xl bg-brand-600 hover:bg-brand-500 disabled:opacity-50 text-white font-bold cursor-pointer"
+                          >
+                            {secTestEmailBusy ? 'Sending Test OTP Email...' : `Send Test Email to ${currentUser.email}`}
+                          </button>
+                          {secTestEmailResult && (
+                            <div className={`p-2.5 rounded-xl text-[11px] border ${
+                              secTestEmailResult.ok
+                                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                                : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                            }`}>
+                              {secTestEmailResult.message}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Database Persistence & Backup */}
+                        <div className="glass-panel p-5 rounded-2xl border border-amber-500/30 space-y-3">
+                          <div className="flex items-center justify-between">
+                            <h3 className="text-sm font-bold text-slate-100 flex items-center gap-2">
+                              <Icons.Shield />
+                              <span>Database Persistence</span>
+                            </h3>
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold border ${
+                              secInfo?.db_persistence?.is_persistent
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                            }`}>
+                              {secInfo?.db_persistence?.mode || 'SQLITE3'}
+                            </span>
+                          </div>
+                          {secInfo?.db_persistence?.warning && (
+                            <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-[11px] leading-relaxed">
+                              {secInfo.db_persistence.warning}
+                            </div>
+                          )}
+                          <div className="text-[11px] text-slate-400 space-y-1 font-mono">
+                            <div>File: {secInfo?.db_persistence?.db_filename || 'credgen.db'}</div>
+                            <div>Size: {secInfo?.db_persistence?.db_size_bytes ? `${Math.round(secInfo.db_persistence.db_size_bytes / 1024)} KB` : '—'}</div>
+                            <div>Password Reset On Restart: DISABLED (Fixed ✓)</div>
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              disabled={secBackupBusy}
+                              onClick={handleAdminExportBackup}
+                              className="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-bold cursor-pointer"
+                            >
+                              Export JSON Backup
+                            </button>
+                            <label className="flex-1 py-2 rounded-xl bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-200 font-bold cursor-pointer text-center">
+                              Restore Backup
+                              <input type="file" accept="application/json" onChange={handleAdminRestoreBackup} className="hidden" />
+                            </label>
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 

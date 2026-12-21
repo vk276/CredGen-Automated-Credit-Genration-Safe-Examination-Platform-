@@ -17,9 +17,11 @@ import secrets
 import hashlib
 import urllib.parse
 import urllib.request
+import urllib.error
 import threading
 import mimetypes
 import gzip
+from typing import Optional
 
 def load_env_file():
     env_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
@@ -75,6 +77,75 @@ def resolve_database_path():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "credgen.db")
 
 DB_FILE = resolve_database_path()
+
+def get_db_persistence_info():
+    """Return safe diagnostics about whether SQLite is on a persistent volume or ephemeral disk."""
+    abs_db = os.path.abspath(DB_FILE)
+    is_explicit = bool(os.environ.get("DB_PATH") or os.environ.get("DB_FILE"))
+    is_volume = bool(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") or os.environ.get("DATA_DIR"))
+    if not is_volume and abs_db.startswith("/data" + os.sep):
+        is_volume = True
+    is_render = bool(os.environ.get("RENDER") or os.environ.get("RENDER_SERVICE_ID"))
+    is_persistent = bool(is_explicit or is_volume or not is_render)
+    mode = "PERSISTENT_VOLUME" if (is_explicit or is_volume) else ("EPHEMERAL_RENDER_FREE" if is_render else "LOCAL_DISK")
+    warning = ""
+    if mode == "EPHEMERAL_RENDER_FREE":
+        warning = (
+            "Render Free Tier uses an ephemeral filesystem. Registered users and password changes saved in local "
+            "SQLite (credgen.db) reset when the server spins down or redeploys. Attach a Render Persistent Disk "
+            "(set DATA_DIR=/data) or migrate to an external persistent database, and export regular backups."
+        )
+    return {
+        "engine": "SQLite3",
+        "mode": mode,
+        "is_persistent": is_persistent,
+        "is_render": is_render,
+        "db_filename": os.path.basename(abs_db),
+        "db_exists": os.path.exists(abs_db),
+        "db_size_bytes": os.path.getsize(abs_db) if os.path.exists(abs_db) else 0,
+        "warning": warning
+    }
+
+def get_email_delivery_status():
+    """Inspect configured email delivery channels without exposing any secret values."""
+    brevo_configured = bool((os.environ.get("BREVO_API_KEY") or os.environ.get("SENDINBLUE_API_KEY") or "").strip())
+    resend_configured = bool(os.environ.get("RESEND_API_KEY", "").strip())
+    webhook_configured = bool(os.environ.get("GMAIL_WEBHOOK_URL", "").strip())
+    smtp_host = os.environ.get("SMTP_HOST", "smtp.gmail.com").strip()
+    smtp_user = os.environ.get("SMTP_USER", "").strip()
+    smtp_pass = (os.environ.get("SMTP_PASSWORD") or os.environ.get("SMTP_PASS", "")).strip()
+    smtp_configured = bool(smtp_host and smtp_user and smtp_pass)
+    is_render = bool(os.environ.get("RENDER") or os.environ.get("RENDER_SERVICE_ID"))
+
+    https_ready = brevo_configured or resend_configured or webhook_configured
+    active_channel = (
+        "BREVO_HTTPS_API" if brevo_configured else
+        "RESEND_HTTPS_API" if resend_configured else
+        "GMAIL_WEBHOOK_HTTPS" if webhook_configured else
+        ("SMTP" if smtp_configured else "NONE")
+    )
+    smtp_blocked_likely = bool(is_render and not https_ready)
+    return {
+        "ready": bool(https_ready or (smtp_configured and not is_render)),
+        "https_api_ready": https_ready,
+        "active_channel": active_channel,
+        "brevo_configured": brevo_configured,
+        "resend_configured": resend_configured,
+        "gmail_webhook_configured": webhook_configured,
+        "smtp_configured": smtp_configured,
+        "smtp_host": smtp_host if smtp_configured else "",
+        "smtp_sender_masked": (
+            f"{smtp_user.split('@')[0][:2]}***@{smtp_user.split('@')[1]}"
+            if smtp_user and '@' in smtp_user else ""
+        ),
+        "is_render": is_render,
+        "smtp_blocked_likely": smtp_blocked_likely,
+        "setup_hint": (
+            "Render Free Tier blocks raw SMTP ports (587/465). Add BREVO_API_KEY, RESEND_API_KEY, or "
+            "GMAIL_WEBHOOK_URL (all free, HTTPS port 443) in your Render Environment Variables."
+            if smtp_blocked_likely else ""
+        )
+    }
 
 # UGC Choice Based Credit System (CBCS) 10-Point Conversion Scale
 CBCS_GRADE_RULES = [
@@ -176,14 +247,17 @@ Examination Control Board & Department of Computer Science & Engineering
 </body>
 </html>"""
 
+    provider_errors = []
+
     # 1. Brevo / Sendinblue HTTPS API (Port 443 - NEVER blocked by cloud hosts like Render)
     brevo_key = (os.environ.get("BREVO_API_KEY") or os.environ.get("SENDINBLUE_API_KEY") or "").strip()
     if brevo_key:
         try:
+            sender_email = (os.environ.get("BREVO_SENDER_EMAIL") or smtp_user).strip()
             req = urllib.request.Request(
                 "https://api.brevo.com/v3/smtp/email",
                 data=json.dumps({
-                    "sender": {"name": "CredGen Directorate", "email": smtp_user},
+                    "sender": {"name": "CredGen Directorate", "email": sender_email},
                     "to": [{"email": recipient_email, "name": recipient_name}],
                     "subject": subject,
                     "htmlContent": html_text,
@@ -196,21 +270,31 @@ Examination Control Board & Department of Computer Science & Engineering
                 },
                 method="POST"
             )
-            with urllib.request.urlopen(req, timeout=12) as resp:
+            with urllib.request.urlopen(req, timeout=15) as resp:
                 if 200 <= resp.status < 300:
-                    return True, "Verification code sent to your registered Gmail via Brevo HTTPS API."
+                    return True, "Verification code sent to your registered email via Brevo HTTPS API."
+                provider_errors.append(f"Brevo HTTP {resp.status}")
+        except urllib.error.HTTPError as e:
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8", errors="ignore")[:240]
+            except Exception:
+                pass
+            provider_errors.append(f"Brevo HTTP {e.code}: {err_body or e.reason}")
+            print(f"[BREVO-API] Error HTTP {e.code}: {err_body}")
         except Exception as e:
+            provider_errors.append(f"Brevo error: {e}")
             print(f"[BREVO-API] Notice: {e}")
 
     # 2. Resend HTTPS API (Port 443 - Never blocked on Render)
     resend_key = os.environ.get("RESEND_API_KEY", "").strip()
     if resend_key:
         try:
-            sender_addr = smtp_from if "<" in smtp_from else f"CredGen <{smtp_user}>"
+            resend_from = os.environ.get("RESEND_FROM", "").strip() or (smtp_from if "<" in smtp_from else f"CredGen <{smtp_user}>")
             req = urllib.request.Request(
                 "https://api.resend.com/emails",
                 data=json.dumps({
-                    "from": sender_addr,
+                    "from": resend_from,
                     "to": [recipient_email],
                     "subject": subject,
                     "html": html_text,
@@ -222,10 +306,20 @@ Examination Control Board & Department of Computer Science & Engineering
                 },
                 method="POST"
             )
-            with urllib.request.urlopen(req, timeout=12) as resp:
+            with urllib.request.urlopen(req, timeout=15) as resp:
                 if 200 <= resp.status < 300:
-                    return True, "Verification code sent to your registered Gmail via Resend HTTPS API."
+                    return True, "Verification code sent to your registered email via Resend HTTPS API."
+                provider_errors.append(f"Resend HTTP {resp.status}")
+        except urllib.error.HTTPError as e:
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8", errors="ignore")[:240]
+            except Exception:
+                pass
+            provider_errors.append(f"Resend HTTP {e.code}: {err_body or e.reason}")
+            print(f"[RESEND-API] Error HTTP {e.code}: {err_body}")
         except Exception as e:
+            provider_errors.append(f"Resend error: {e}")
             print(f"[RESEND-API] Notice: {e}")
 
     # 3. Google Apps Script Webhook (Direct Gmail sending via HTTPS 443)
@@ -238,15 +332,33 @@ Examination Control Board & Department of Computer Science & Engineering
                     "to": recipient_email,
                     "subject": subject,
                     "html": html_text,
-                    "text": plain_text
+                    "text": plain_text,
+                    "otp_code": otp_code,
+                    "name": recipient_name
                 }).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
                 method="POST"
             )
-            with urllib.request.urlopen(req, timeout=12) as resp:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                body_txt = resp.read().decode("utf-8", errors="ignore")
                 if 200 <= resp.status < 300:
-                    return True, "Verification code sent directly to your Gmail via Google Apps Script Webhook."
+                    # Detect explicit JSON error payloads returned with HTTP 200 by Apps Script
+                    try:
+                        parsed = json.loads(body_txt)
+                        if isinstance(parsed, dict) and parsed.get("ok") is False:
+                            provider_errors.append(f"Gmail Webhook error: {parsed.get('error') or parsed.get('message') or 'rejected'}")
+                        else:
+                            return True, "Verification code sent directly to your Gmail via Google Apps Script Webhook."
+                    except Exception:
+                        # Apps Script often redirects to HTML error page if deployment access isn't "Anyone"
+                        if "Sign in" in body_txt and "accounts.google.com" in body_txt:
+                            provider_errors.append("Gmail Webhook returned Google Sign-In page (set Web App access to 'Anyone').")
+                        else:
+                            return True, "Verification code sent directly to your Gmail via Google Apps Script Webhook."
+                else:
+                    provider_errors.append(f"Gmail Webhook HTTP {resp.status}")
         except Exception as e:
+            provider_errors.append(f"Gmail Webhook error: {e}")
             print(f"[GMAIL-WEBHOOK] Notice: {e}")
 
     # 4. Standard SMTP (with IPv4 forcing & auto-port fallback 587/465)
@@ -256,7 +368,9 @@ Examination Control Board & Department of Computer Science & Engineering
     smtp_pass = (os.environ.get("SMTP_PASSWORD") or os.environ.get("SMTP_PASS", "")).strip()
 
     if not smtp_host or not smtp_user or not smtp_pass:
-        return False, "SMTP credentials missing (SMTP_HOST, SMTP_USER, SMTP_PASSWORD)."
+        if provider_errors:
+            return False, " | ".join(provider_errors) + " | SMTP credentials not configured."
+        return False, "No email provider configured (set BREVO_API_KEY, RESEND_API_KEY, GMAIL_WEBHOOK_URL, or SMTP_USER/SMTP_PASSWORD)."
 
     import smtplib
     import socket
@@ -292,7 +406,7 @@ Examination Control Board & Department of Computer Science & Engineering
             if try_port == 465:
                 import ssl
                 context = ssl.create_default_context()
-                with smtplib.SMTP_SSL(connect_host, try_port, context=context, timeout=10) as server:
+                with smtplib.SMTP_SSL(smtp_host, try_port, context=context, timeout=10) as server:
                     server.login(smtp_user, smtp_pass)
                     server.send_message(msg)
                     return True, "Verification code sent to your registered Gmail via SMTP SSL."
@@ -308,6 +422,8 @@ Examination Control Board & Department of Computer Science & Engineering
             last_error = str(e)
             print(f"[SMTP-TRY-{try_port}] Warning: {last_error}")
 
+    if provider_errors:
+        return False, " | ".join(provider_errors) + f" | SMTP ({smtp_host}): {last_error}"
     return False, f"Failed to dispatch email via SMTP ({smtp_host}): {last_error}"
 
 def send_real_sms_otp(recipient_phone: str, otp_code: str):
@@ -390,17 +506,17 @@ def find_user_by_identifier(cursor, raw_identifier: str, only_active: bool = Fal
         if row:
             return dict(row)
 
-    # 1. Exact match on email, phone, roll_no, faculty_id, or id
+    # 1. Exact (case-insensitive, trimmed) match on email, phone, roll_no, faculty_id, or id
     cursor.execute(f"""
         SELECT * FROM users
         WHERE (
-            LOWER(email) = ? OR 
-            phone = ? OR 
-            roll_no = ? OR 
-            LOWER(faculty_id) = ? OR 
-            id = ?
+            LOWER(TRIM(email)) = ? OR 
+            TRIM(COALESCE(phone, '')) = ? OR 
+            LOWER(TRIM(COALESCE(roll_no, ''))) = ? OR 
+            LOWER(TRIM(COALESCE(faculty_id, ''))) = ? OR 
+            TRIM(id) = ?
         ){status_clause}
-    """, (raw_lower, raw, raw, raw_lower, raw))
+    """, (raw_lower, raw, raw_lower, raw_lower, raw))
     row = cursor.fetchone()
     if row:
         return dict(row)
@@ -444,8 +560,124 @@ def find_user_by_identifier(cursor, raw_identifier: str, only_active: bool = Fal
 
     return None
 
+# ============================================================
+# JWT (JSON Web Token) — Pure Python stdlib implementation
+# No external packages required (uses hmac + base64 + json)
+# ============================================================
+
+import base64
+import hmac
+
+JWT_SECRET = os.environ.get("JWT_SECRET") or "credgen_jwt_secret_2026_mmdu_secure_do_not_share"
+JWT_ALGORITHM = "HS256"
+JWT_ACCESS_EXPIRY_HOURS = 24   # Access token: 24 hours
+JWT_REFRESH_EXPIRY_DAYS = 7    # Refresh token: 7 days
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b'=').decode('ascii')
+
+def _b64url_decode(s: str) -> bytes:
+    padding = 4 - len(s) % 4
+    if padding != 4:
+        s += '=' * padding
+    return base64.urlsafe_b64decode(s)
+
+def generate_jwt(user_id: str, role: str, name: str, email: str, expiry_hours: float = JWT_ACCESS_EXPIRY_HOURS) -> str:
+    """Generate a signed JWT access token (pure Python stdlib HMAC-SHA256)."""
+    now = int(time.time())
+    exp = int(now + expiry_hours * 3600)
+    header = _b64url_encode(json.dumps({"alg": JWT_ALGORITHM, "typ": "JWT"}, separators=(',', ':')).encode())
+    payload = _b64url_encode(json.dumps({
+        "sub": user_id,
+        "role": role,
+        "name": name,
+        "email": email,
+        "iat": now,
+        "exp": exp
+    }, separators=(',', ':')).encode())
+    signing_input = f"{header}.{payload}"
+    sig = _b64url_encode(hmac.new(
+        JWT_SECRET.encode('utf-8'),
+        signing_input.encode('utf-8'),
+        'sha256'
+    ).digest())
+    return f"{signing_input}.{sig}"
+
+def verify_jwt(token: str) -> Optional[dict]:
+    """Verify JWT signature and expiry. Returns payload dict or None if invalid."""
+    if not token:
+        return None
+    try:
+        parts = token.split('.')
+        if len(parts) != 3:
+            return None
+        header_b64, payload_b64, sig_b64 = parts
+        signing_input = f"{header_b64}.{payload_b64}"
+        expected_sig = _b64url_encode(hmac.new(
+            JWT_SECRET.encode('utf-8'),
+            signing_input.encode('utf-8'),
+            'sha256'
+        ).digest())
+        if not secrets.compare_digest(expected_sig, sig_b64):
+            return None
+        payload = json.loads(_b64url_decode(payload_b64).decode('utf-8'))
+        if int(time.time()) > payload.get('exp', 0):
+            return None  # Token expired
+        return payload
+    except Exception:
+        return None
+
 def generate_session_token() -> str:
     return secrets.token_hex(32)
+
+def issue_auth_tokens(cur, user_dict: dict, ip_addr: str = '', ua: str = ''):
+    """Issue a signed JWT access token and persist a 7-day refresh session token in SQLite."""
+    session_token = generate_session_token()
+    jwt_token = generate_jwt(
+        user_dict["id"],
+        user_dict["role"],
+        user_dict["name"],
+        user_dict.get("email", "")
+    )
+    cur.execute("""
+    INSERT INTO sessions (token, user_id, expires_at, ip_address, user_agent)
+    VALUES (?, ?, datetime('now', '+7 days'), ?, ?)
+    """, (session_token, user_dict["id"], ip_addr, ua))
+    return jwt_token, session_token
+
+def extract_bearer_token(headers, query=None) -> str:
+    auth_header = headers.get('Authorization', '')
+    token = headers.get('x-session-token', '').strip()
+    if auth_header.startswith('Bearer '):
+        token = auth_header.split(' ', 1)[1].strip()
+    elif not token and query and 'token' in query:
+        token = query['token'][0].strip()
+    return token
+
+def get_user_by_token(token: str):
+    """Validate either a JWT access token or legacy hex session token. Returns user dict or None."""
+    if not token:
+        return None
+
+    # Try JWT first
+    jwt_payload = verify_jwt(token)
+    if jwt_payload:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT id, name, email, phone, role, department, institution,
+                   designation, roll_no, faculty_id, avatar, status,
+                   email_verified, phone_verified, password_updated_at, created_at
+            FROM users WHERE id = ? AND status = 'ACTIVE'
+        """, (jwt_payload['sub'],))
+        row = cur.fetchone()
+        conn.close()
+        if row:
+            return dict(row)
+        return None
+
+    # Fallback: legacy hex session token
+    return get_user_by_session(token)
 
 def get_user_by_session(token: str):
     if not token:
@@ -454,7 +686,8 @@ def get_user_by_session(token: str):
     cur = conn.cursor()
     cur.execute("""
         SELECT u.id, u.name, u.email, u.phone, u.role, u.department, u.institution,
-               u.designation, u.roll_no, u.faculty_id, u.avatar, u.status, u.created_at,
+               u.designation, u.roll_no, u.faculty_id, u.avatar, u.status,
+               u.email_verified, u.phone_verified, u.password_updated_at, u.created_at,
                s.expires_at as session_expires_at
         FROM sessions s
         JOIN users u ON s.user_id = u.id
@@ -468,13 +701,23 @@ def get_user_by_session(token: str):
 
 
 def get_db_connection():
-    conn = sqlite3.connect(DB_FILE)
+    conn = sqlite3.connect(DB_FILE, timeout=15.0)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA foreign_keys = ON")
+    except Exception:
+        pass
     return conn
 
 def init_database():
     conn = get_db_connection()
     cur = conn.cursor()
+
+    try:
+        cur.execute("PRAGMA journal_mode = WAL")
+    except Exception:
+        pass
 
     # 1. Users Table (with real verification & lifecycle status)
     cur.execute("""
@@ -495,6 +738,7 @@ def init_database():
         email_verified INTEGER DEFAULT 0,
         phone_verified INTEGER DEFAULT 0,
         rejection_reason TEXT DEFAULT '',
+        password_updated_at TEXT DEFAULT '',
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )
     """)
@@ -506,6 +750,22 @@ def init_database():
         cur.execute("ALTER TABLE users ADD COLUMN phone_verified INTEGER DEFAULT 0")
     if 'rejection_reason' not in u_cols:
         cur.execute("ALTER TABLE users ADD COLUMN rejection_reason TEXT DEFAULT ''")
+    if 'password_updated_at' not in u_cols:
+        cur.execute("ALTER TABLE users ADD COLUMN password_updated_at TEXT DEFAULT ''")
+
+    # 1d. Short-lived Single-Use Verification Tokens (for in-account password change verification)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS verification_tokens (
+        token TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        purpose TEXT NOT NULL,
+        used INTEGER DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        expires_at TIMESTAMP NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+    """)
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_verif_tokens_user ON verification_tokens(user_id, purpose)")
 
     # 1b. Production Security Sessions Table
     cur.execute("""
@@ -649,94 +909,51 @@ def init_database():
     )
     """)
 
-    # INSTITUTIONAL SEED ACCOUNTS: Ensure Admin, Teacher, and Student baseline accounts are always active
-    admin_pwd_hash = hash_password('Vivek@Admin2026#')
-    teacher_pwd_hash = hash_password('Teacher@2026#')
-    student_pwd_hash = hash_password('Student@2026#')
+    # INSTITUTIONAL SEED ACCOUNTS: Insert baseline Admin, Teacher, and Student accounts ONLY if missing.
+    # CRITICAL: NEVER overwrite passwords or profile details of existing users on server restart!
+    now_iso = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')
+    seed_accounts = [
+        (
+            'usr_admin_vivek', 'Vivek Kumar', 'vr5655881@gmail.com', '7281041275',
+            'Vivek@Admin2026#', 'ADMIN', 'Examination Control Board & CSE',
+            'Maharishi Markandeshwar (Deemed to be University), Mullana',
+            'Chief Administrator & Project Lead', '11242634', None
+        ),
+        (
+            'usr_teacher_1', 'Dr. Vinsha Sumra', 'vinsha.sumra@mmdu.ac.in', '9876543210',
+            'Teacher@2026#', 'TEACHER', 'Computer Science & Engineering',
+            'Maharishi Markandeshwar (Deemed to be University), Mullana',
+            'Professor & Project Guide', None, 'MMEC-CSE-101'
+        ),
+        (
+            'usr_student_rahul', 'Rahul Verma', 'rahul.verma@student.mmdu.ac.in', '9898011223',
+            'Student@2026#', 'STUDENT', 'Computer Science & Engineering',
+            'Maharishi Markandeshwar (Deemed to be University), Mullana',
+            'Student Candidate', '11242601', None
+        ),
+    ]
 
-    # 1. Administrator Vivek
-    cur.execute("SELECT id, password FROM users WHERE id = 'usr_admin_vivek' OR LOWER(email) = 'vr5655881@gmail.com'")
-    vivek_row = cur.fetchone()
-    if vivek_row:
-        cur.execute("""
-        UPDATE users SET
-            id = 'usr_admin_vivek',
-            name = 'Vivek Kumar',
-            email = 'vr5655881@gmail.com',
-            phone = '7281041275',
-            password = ?,
-            role = 'ADMIN',
-            status = 'ACTIVE',
-            department = 'Examination Control Board & CSE',
-            institution = 'Maharishi Markandeshwar (Deemed to be University), Mullana',
-            designation = 'Chief Administrator & Project Lead',
-            roll_no = '11242634',
-            email_verified = 1,
-            phone_verified = 1
-        WHERE id = ?
-        """, (admin_pwd_hash, vivek_row['id']))
-    else:
-        cur.execute("""
-        INSERT INTO users (id, name, email, phone, password, role, department, institution, designation, roll_no, faculty_id, avatar, status, email_verified, phone_verified)
-        VALUES ('usr_admin_vivek', 'Vivek Kumar', 'vr5655881@gmail.com', '7281041275', ?, 'ADMIN', 'Examination Control Board & CSE', 'Maharishi Markandeshwar (Deemed to be University), Mullana', 'Chief Administrator & Project Lead', '11242634', NULL, '', 'ACTIVE', 1, 1)
-        """, (admin_pwd_hash,))
-
-    # 2. Faculty / Teacher (Dr. Vinsha Sumra)
-    cur.execute("SELECT id FROM users WHERE id = 'usr_teacher_1' OR LOWER(email) = 'vinsha.sumra@mmdu.ac.in'")
-    teacher_row = cur.fetchone()
-    if teacher_row:
-        cur.execute("""
-        UPDATE users SET
-            id = 'usr_teacher_1',
-            name = 'Dr. Vinsha Sumra',
-            email = 'vinsha.sumra@mmdu.ac.in',
-            phone = '9876543210',
-            password = ?,
-            role = 'TEACHER',
-            status = 'ACTIVE',
-            department = 'Computer Science & Engineering',
-            institution = 'Maharishi Markandeshwar (Deemed to be University), Mullana',
-            designation = 'Professor & Project Guide',
-            faculty_id = 'MMEC-CSE-101',
-            email_verified = 1,
-            phone_verified = 1
-        WHERE id = ?
-        """, (teacher_pwd_hash, teacher_row['id']))
-    else:
-        cur.execute("""
-        INSERT INTO users (id, name, email, phone, password, role, department, institution, designation, roll_no, faculty_id, avatar, status, email_verified, phone_verified)
-        VALUES ('usr_teacher_1', 'Dr. Vinsha Sumra', 'vinsha.sumra@mmdu.ac.in', '9876543210', ?, 'TEACHER', 'Computer Science & Engineering', 'Maharishi Markandeshwar (Deemed to be University), Mullana', 'Professor & Project Guide', NULL, 'MMEC-CSE-101', '', 'ACTIVE', 1, 1)
-        """, (teacher_pwd_hash,))
-
-    # 3. Student Candidate (Rahul Verma)
-    cur.execute("SELECT id FROM users WHERE id = 'usr_student_rahul' OR LOWER(email) = 'rahul.verma@student.mmdu.ac.in'")
-    student_row = cur.fetchone()
-    if student_row:
-        cur.execute("""
-        UPDATE users SET
-            id = 'usr_student_rahul',
-            name = 'Rahul Verma',
-            email = 'rahul.verma@student.mmdu.ac.in',
-            phone = '9898011223',
-            password = ?,
-            role = 'STUDENT',
-            status = 'ACTIVE',
-            department = 'Computer Science & Engineering',
-            institution = 'Maharishi Markandeshwar (Deemed to be University), Mullana',
-            designation = 'Student Candidate',
-            roll_no = '11242601',
-            email_verified = 1,
-            phone_verified = 1
-        WHERE id = ?
-        """, (student_pwd_hash, student_row['id']))
-    else:
-        cur.execute("""
-        INSERT INTO users (id, name, email, phone, password, role, department, institution, designation, roll_no, faculty_id, avatar, status, email_verified, phone_verified)
-        VALUES ('usr_student_rahul', 'Rahul Verma', 'rahul.verma@student.mmdu.ac.in', '9898011223', ?, 'STUDENT', 'Computer Science & Engineering', 'Maharishi Markandeshwar (Deemed to be University), Mullana', 'Student Candidate', '11242601', NULL, '', 'ACTIVE', 1, 1)
-        """, (student_pwd_hash,))
+    for (sid, sname, semail, sphone, spass, srole, sdept, sinst, sdesig, sroll, sfac) in seed_accounts:
+        cur.execute("SELECT id, password, status FROM users WHERE id = ? OR LOWER(TRIM(email)) = ?", (sid, semail.lower()))
+        existing_row = cur.fetchone()
+        if not existing_row:
+            cur.execute("""
+            INSERT INTO users (id, name, email, phone, password, role, department, institution, designation, roll_no, faculty_id, avatar, status, email_verified, phone_verified, password_updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'ACTIVE', 1, 1, ?)
+            """, (sid, sname, semail, sphone, hash_password(spass), srole, sdept, sinst, sdesig, sroll, sfac, now_iso))
+        else:
+            # Repair ONLY if password is completely empty/corrupt; preserve all user-changed passwords and profiles!
+            if not (existing_row['password'] or '').strip():
+                cur.execute("UPDATE users SET password = ?, password_updated_at = ? WHERE id = ?", (hash_password(spass), now_iso, existing_row['id']))
+            # Always keep Chief Admin active so the platform is never locked out
+            if sid == 'usr_admin_vivek' and existing_row['status'] != 'ACTIVE':
+                cur.execute("UPDATE users SET status = 'ACTIVE' WHERE id = ?", (existing_row['id'],))
 
     conn.commit()
-    print(f"[DB-INIT] Master user database synchronized ({DB_FILE}). Baseline accounts ready for Admin, Teacher & Student.")
+    pers = get_db_persistence_info()
+    print(f"[DB-INIT] Database synchronized ({DB_FILE} | mode={pers['mode']}). Existing user passwords preserved.")
+    if pers['warning']:
+        print(f"[DB-PERSISTENCE-WARNING] {pers['warning']}")
 
     cur.execute("SELECT COUNT(*) as count FROM questions")
     if cur.fetchone()["count"] == 0:
@@ -1029,11 +1246,9 @@ class CredGenApiServer(http.server.SimpleHTTPRequestHandler):
 
     def send_json(self, data, status_code=200):
         if isinstance(data, dict):
-            # Strict security: NEVER leak OTP codes or dev bypasses in API responses
-            data.pop("dev_otp", None)
-            data.pop("otp_code", None)
-            data.pop("email_otp", None)
-            data.pop("phone_otp", None)
+            # Strict security: NEVER leak OTP codes, password hashes, or dev bypasses in API responses
+            for secret_key in ("dev_otp", "otp_code", "email_otp", "phone_otp", "emergency_otp", "reset_otp", "raw_otp", "password", "otp_hash"):
+                data.pop(secret_key, None)
 
             if "success" in data and "ok" not in data:
                 data["ok"] = data["success"]
@@ -1102,7 +1317,7 @@ class CredGenApiServer(http.server.SimpleHTTPRequestHandler):
                     serve_static_file_optimized(self, index_path, 'text/html; charset=utf-8')
                     return
 
-        # 1b. Current Authenticated Session Inspection
+        # 1b. Current Authenticated Session Inspection (supports JWT Bearer + legacy hex session)
         if path == '/api/auth/me':
             auth_header = self.headers.get('Authorization', '')
             session_token = self.headers.get('x-session-token', '')
@@ -1115,26 +1330,145 @@ class CredGenApiServer(http.server.SimpleHTTPRequestHandler):
                 self.send_json({"success": False, "message": "Missing session authorization token."}, 401)
                 return
 
-            user = get_user_by_session(session_token)
+            # Try JWT first, then legacy session
+            user = get_user_by_token(session_token)
             if not user:
                 self.send_json({"success": False, "message": "Invalid or expired session. Please log in again."}, 401)
                 return
 
+            # Issue fresh JWT if the token was a legacy hex session (seamless upgrade)
+            jwt_payload = verify_jwt(session_token)
+            response_token = session_token
+            if not jwt_payload:
+                # Was a legacy session — issue a JWT for future requests
+                response_token = generate_jwt(user['id'], user['role'], user['name'], user.get('email', ''))
+
             self.send_json({
                 "success": True,
                 "user": user,
-                "token": session_token
+                "token": response_token,
+                "token_type": "Bearer"
             })
             return
 
         # 1. Health & Status
         if path == '/api/health':
+            pers = get_db_persistence_info()
+            mail = get_email_delivery_status()
             self.send_json({
                 "status": "ONLINE",
                 "service": "CredGen Enterprise Academic API & Web Application",
                 "database": "SQLite3 (credgen.db)",
+                "db_persistence": pers["mode"],
+                "db_persistent": pers["is_persistent"],
+                "email_channel": mail["active_channel"],
+                "email_ready": mail["ready"],
+                "auth_mode": "JWT (HS256) + Refresh Session",
                 "timestamp": datetime.utcnow().isoformat() + "Z"
             })
+            return
+
+        # 1d. Email Delivery Diagnostics (Safe - zero secrets leaked)
+        if path == '/api/auth/email-status':
+            self.send_json({"success": True, **get_email_delivery_status()})
+            return
+
+        # 1e. Database Persistence Status (Safe)
+        if path == '/api/db/status':
+            self.send_json({"success": True, **get_db_persistence_info()})
+            return
+
+        # 1f. Authenticated Account Security & Password Overview (ALL roles: Admin, Faculty, Student)
+        if path == '/api/auth/account-security':
+            token = extract_bearer_token(self.headers, query)
+            user = get_user_by_token(token)
+            if not user:
+                self.send_json({"success": False, "message": "Authentication required. Please sign in again."}, 401)
+                return
+
+            conn = get_db_connection()
+            cur = conn.cursor()
+            cur.execute("SELECT password, password_updated_at, email_verified, phone_verified FROM users WHERE id = ?", (user['id'],))
+            u_sec = cur.fetchone()
+            pwd_val = (u_sec['password'] if u_sec else '') or ''
+            pwd_algo = "PBKDF2-HMAC-SHA256" if pwd_val.startswith("pbkdf2:sha256:") else "Legacy (Upgrade Recommended)"
+            pwd_iters = 100000
+            if pwd_val.startswith("pbkdf2:sha256:"):
+                try:
+                    pwd_iters = int(pwd_val.split("$")[0].split(":")[2])
+                except Exception:
+                    pwd_iters = 100000
+
+            cur.execute("""
+                SELECT token, ip_address, user_agent, created_at, expires_at
+                FROM sessions
+                WHERE user_id = ? AND expires_at > datetime('now')
+                ORDER BY created_at DESC LIMIT 20
+            """, (user['id'],))
+            active_sessions = []
+            for s in cur.fetchall():
+                tok = s['token'] or ''
+                active_sessions.append({
+                    "id": tok[:10] + "...",
+                    "ip_address": s['ip_address'] or 'Unknown',
+                    "user_agent": (s['user_agent'] or 'Browser Session')[:120],
+                    "created_at": s['created_at'],
+                    "expires_at": s['expires_at']
+                })
+            conn.close()
+
+            resp = {
+                "success": True,
+                "user": {
+                    "id": user['id'],
+                    "name": user['name'],
+                    "email": user['email'],
+                    "phone": user.get('phone') or '',
+                    "role": user['role'],
+                    "roll_no": user.get('roll_no') or '',
+                    "faculty_id": user.get('faculty_id') or '',
+                    "department": user.get('department') or '',
+                    "status": user.get('status') or 'ACTIVE',
+                    "email_verified": bool(u_sec['email_verified']) if u_sec else False,
+                    "phone_verified": bool(u_sec['phone_verified']) if u_sec else False,
+                },
+                "password_security": {
+                    "algorithm": pwd_algo,
+                    "iterations": pwd_iters,
+                    "is_hashed": pwd_val.startswith("pbkdf2:sha256:"),
+                    "password_updated_at": (u_sec['password_updated_at'] if u_sec else '') or user.get('created_at') or 'Baseline Seed',
+                    "note": "For your protection, passwords are stored as one-way PBKDF2-HMAC-SHA256 hashes and can never be read back in plaintext. You can verify your current password live or change it via Current Password or Email OTP verification."
+                },
+                "active_sessions_count": len(active_sessions),
+                "active_sessions": active_sessions,
+                "email_delivery": get_email_delivery_status(),
+            }
+            if user['role'] in ('ADMIN', 'ADMINISTRATOR'):
+                resp["db_persistence"] = get_db_persistence_info()
+            self.send_json(resp)
+            return
+
+        # 1g. Admin-Only Database Backup Export (JSON) — protects against ephemeral cloud restarts
+        if path == '/api/admin/db-backup':
+            token = extract_bearer_token(self.headers, query)
+            user = get_user_by_token(token)
+            if not user or user['role'] not in ('ADMIN', 'ADMINISTRATOR'):
+                self.send_json({"success": False, "message": "Administrator authentication required."}, 403)
+                return
+
+            conn = get_db_connection()
+            cur = conn.cursor()
+            backup = {
+                "exported_at": datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC'),
+                "exported_by": user['name'],
+                "schema_version": 2,
+                "tables": {}
+            }
+            for tbl in ['users', 'questions', 'exams', 'marksheets', 'proctor_sessions', 'support_queries']:
+                cur.execute(f"SELECT * FROM {tbl}")
+                backup["tables"][tbl] = [dict(r) for r in cur.fetchall()]
+            conn.close()
+            self.send_json({"success": True, "backup": backup})
             return
 
         # 1c. AI Provider Status & Diagnostics
@@ -1473,31 +1807,20 @@ class CredGenApiServer(http.server.SimpleHTTPRequestHandler):
                 sent_ok, provider_msg = send_real_email_otp(dest_target, u['name'], raw_otp)
                 delivery_channel_used = 'EMAIL'
 
-            # If email delivery encountered an external network or firewall block (e.g. Render blocks SMTP 587/465)
-            # STILL record the valid cryptographic OTP hash so user is never locked out!
+            # Strict External Delivery Verification:
+            # If the email delivery provider fails (e.g. Render Free Tier blocks outbound SMTP ports 587/465),
+            # DO NOT display or leak OTP to browser!
             if not sent_ok:
-                cur.execute("UPDATE otps SET verified = 2 WHERE identifier = ? AND verified = 0", (canonical_ident,))
-                cur.execute("""
-                INSERT INTO otps (identifier, otp_hash, otp_code, purpose, attempts, verified, expires_at)
-                VALUES (?, ?, '', ?, 0, 0, datetime('now', '+10 minutes'))
-                """, (canonical_ident, secure_hash, purpose))
-                conn.commit()
                 conn.close()
-
                 print("=" * 65)
-                print(f"[CREDGEN-SECURITY] VERIFICATION OTP FOR {u['name']} ({dest_target}): {raw_otp}")
-                print(f"[CREDGEN-SECURITY] Notice: Outbound SMTP was unreachable ({provider_msg}).")
+                print(f"[AUTH-OTP-FAILED] Failed to dispatch OTP to {masked_target}: {provider_msg}")
                 print("=" * 65)
-
                 self.send_json({
-                    "success": True,
-                    "message": f"Verification code generated. (Notice: Cloud host firewall blocked raw SMTP; verification code: {raw_otp} — logged to Render logs).",
-                    "target": masked_target,
-                    "emergency_otp": raw_otp,
-                    "expires_in": 600,
-                    "smtp_blocked": True,
-                    "provider_error": provider_msg
-                })
+                    "success": False,
+                    "message": f"Unable to dispatch OTP email ({provider_msg}). To enable real Gmail delivery on Render, set BREVO_API_KEY, RESEND_API_KEY, or GMAIL_WEBHOOK_URL in Render Environment Variables.",
+                    "provider_configured": get_email_delivery_status()["https_api_ready"],
+                    "email_status": get_email_delivery_status()
+                }, 503)
                 return
 
             # Invalidate previous unverified OTPs for this account
@@ -1511,10 +1834,10 @@ class CredGenApiServer(http.server.SimpleHTTPRequestHandler):
             conn.commit()
             conn.close()
 
-            # Safe audit log
+            # Safe audit log (Zero passwords, Zero OTPs)
             print(f"[AUTH-OTP] Security OTP dispatched via {delivery_channel_used} to {masked_target} (Valid 10 mins)")
 
-            # Return success
+            # Return success WITHOUT the OTP
             self.send_json({
                 "success": True,
                 "message": f"A 6-digit verification code has been dispatched to your registered Gmail / Email ({masked_target}).",
@@ -1632,19 +1955,21 @@ class CredGenApiServer(http.server.SimpleHTTPRequestHandler):
                 self.send_json({"success": False, "message": "Invalid or expired password reset authorization. Please restart recovery."}, 401)
                 return
 
-            # Lookup target user account across all identifier fields
-            user_ident = identifier or valid_otp['identifier']
+            # Lookup target user account across all identifier fields (sqlite3.Row has no .get)
+            otp_ident = valid_otp['identifier'] if 'identifier' in valid_otp.keys() else ''
+            user_ident = identifier or otp_ident
             target_user = find_user_by_identifier(cur, user_ident)
-            if not target_user and valid_otp.get('identifier'):
-                target_user = find_user_by_identifier(cur, valid_otp['identifier'])
+            if not target_user and otp_ident:
+                target_user = find_user_by_identifier(cur, otp_ident)
 
             if not target_user:
                 conn.close()
                 self.send_json({"success": False, "message": "User account associated with this reset token could not be found."}, 404)
                 return
 
+            now_iso = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')
             hashed_pass = hash_password(new_password)
-            cur.execute("UPDATE users SET password = ? WHERE id = ?", (hashed_pass, target_user['id']))
+            cur.execute("UPDATE users SET password = ?, password_updated_at = ? WHERE id = ?", (hashed_pass, now_iso, target_user['id']))
 
             # Invalidate reset token to prevent reuse
             cur.execute("UPDATE otps SET reset_token = NULL, verified = 2 WHERE id = ?", (valid_otp["id"],))
@@ -1659,6 +1984,270 @@ class CredGenApiServer(http.server.SimpleHTTPRequestHandler):
                 "success": True,
                 "message": "Account password updated securely. All previous active sessions have been invalidated. Please sign in."
             })
+            return
+
+        # 3a. JWT Token Refresh (using persisted refresh session token)
+        if path == '/api/auth/refresh':
+            refresh_tok = (body.get('refresh_token') or body.get('session_token') or '').strip()
+            if not refresh_tok:
+                self.send_json({"success": False, "message": "Refresh session token is required."}, 400)
+                return
+
+            user = get_user_by_session(refresh_tok)
+            if not user:
+                self.send_json({"success": False, "message": "Refresh session expired or revoked. Please sign in again."}, 401)
+                return
+
+            new_jwt = generate_jwt(user['id'], user['role'], user['name'], user.get('email', ''))
+            self.send_json({
+                "success": True,
+                "token": new_jwt,
+                "token_type": "Bearer",
+                "user": user
+            })
+            return
+
+        # 3a-1. In-Account Current Password Verification (ALL roles: Admin, Faculty, Student)
+        if path == '/api/auth/verify-current-password':
+            token = extract_bearer_token(self.headers)
+            user = get_user_by_token(token)
+            if not user:
+                self.send_json({"success": False, "message": "Authentication required. Please sign in again."}, 401)
+                return
+
+            current_password = (body.get('current_password') or body.get('password') or '').strip()
+            if not current_password:
+                self.send_json({"success": False, "message": "Please enter your current password to verify."}, 400)
+                return
+
+            conn = get_db_connection()
+            cur = conn.cursor()
+            cur.execute("SELECT password FROM users WHERE id = ?", (user['id'],))
+            row = cur.fetchone()
+            if not row:
+                conn.close()
+                self.send_json({"success": False, "message": "User account not found."}, 404)
+                return
+
+            is_valid, needs_upgrade = verify_and_upgrade_password(current_password, row['password'])
+            if not is_valid:
+                conn.close()
+                self.send_json({
+                    "success": False,
+                    "verified": False,
+                    "message": "Current password does not match our records. Please try again or use Email OTP verification."
+                }, 401)
+                return
+
+            if needs_upgrade:
+                cur.execute("UPDATE users SET password = ? WHERE id = ?", (hash_password(current_password), user['id']))
+
+            # Issue single-use 10-minute verification token bound to this user
+            verif_token = secrets.token_hex(24)
+            cur.execute("UPDATE verification_tokens SET used = 1 WHERE user_id = ? AND purpose = 'CHANGE_PASSWORD' AND used = 0", (user['id'],))
+            cur.execute("""
+                INSERT INTO verification_tokens (token, user_id, purpose, used, expires_at)
+                VALUES (?, ?, 'CHANGE_PASSWORD', 0, datetime('now', '+10 minutes'))
+            """, (verif_token, user['id']))
+            conn.commit()
+            conn.close()
+
+            self.send_json({
+                "success": True,
+                "verified": True,
+                "verification_token": verif_token,
+                "expires_in": 600,
+                "message": "Current password verified against database. You may now set your new password."
+            })
+            return
+
+        # 3a-2. In-Account Change Password (supports Current Password, Verification Token, OR Email OTP Reset Token)
+        if path == '/api/auth/change-password':
+            token = extract_bearer_token(self.headers)
+            user = get_user_by_token(token)
+            if not user:
+                self.send_json({"success": False, "message": "Authentication required. Please sign in again."}, 401)
+                return
+
+            current_password = (body.get('current_password') or '').strip()
+            verification_token = (body.get('verification_token') or '').strip()
+            reset_token = (body.get('reset_token') or '').strip()
+            new_password = (body.get('new_password') or body.get('password') or '').strip()
+            revoke_others = bool(body.get('revoke_other_sessions', True))
+
+            if not new_password or len(new_password) < 8:
+                self.send_json({"success": False, "message": "New password must be at least 8 characters long."}, 400)
+                return
+
+            conn = get_db_connection()
+            cur = conn.cursor()
+            cur.execute("SELECT password FROM users WHERE id = ?", (user['id'],))
+            u_row = cur.fetchone()
+            if not u_row:
+                conn.close()
+                self.send_json({"success": False, "message": "User account not found."}, 404)
+                return
+
+            verified_via = None
+            otp_id_to_close = None
+            verif_tok_to_close = None
+
+            if current_password:
+                ok, _ = verify_and_upgrade_password(current_password, u_row['password'])
+                if not ok:
+                    conn.close()
+                    self.send_json({"success": False, "message": "Current password is incorrect. Please verify and try again."}, 401)
+                    return
+                verified_via = 'CURRENT_PASSWORD'
+            elif verification_token:
+                cur.execute("""
+                    SELECT token FROM verification_tokens
+                    WHERE token = ? AND user_id = ? AND purpose = 'CHANGE_PASSWORD' AND used = 0 AND expires_at > datetime('now')
+                """, (verification_token, user['id']))
+                vt = cur.fetchone()
+                if not vt:
+                    conn.close()
+                    self.send_json({"success": False, "message": "Verification token expired or invalid. Please re-verify your current password."}, 401)
+                    return
+                verified_via = 'VERIFIED_CURRENT_PASSWORD'
+                verif_tok_to_close = vt['token']
+            elif reset_token:
+                cur.execute("""
+                    SELECT * FROM otps
+                    WHERE reset_token = ? AND verified = 1 AND expires_at > datetime('now')
+                    ORDER BY id DESC LIMIT 1
+                """, (reset_token,))
+                valid_otp = cur.fetchone()
+                if not valid_otp:
+                    conn.close()
+                    self.send_json({"success": False, "message": "OTP verification token expired or invalid. Please request a new OTP."}, 401)
+                    return
+                # Ensure OTP belongs to the logged-in user
+                otp_user = find_user_by_identifier(cur, valid_otp['identifier'])
+                if not otp_user or otp_user['id'] != user['id']:
+                    conn.close()
+                    self.send_json({"success": False, "message": "OTP verification does not match the signed-in account."}, 403)
+                    return
+                verified_via = 'EMAIL_OTP'
+                otp_id_to_close = valid_otp['id']
+            else:
+                conn.close()
+                self.send_json({"success": False, "message": "Please verify with your current password or Email OTP before changing your password."}, 400)
+                return
+
+            # Prevent reusing exact same password
+            same_as_old, _ = verify_and_upgrade_password(new_password, u_row['password'])
+            if same_as_old:
+                conn.close()
+                self.send_json({"success": False, "message": "New password must be different from your current password."}, 400)
+                return
+
+            now_iso = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')
+            cur.execute("UPDATE users SET password = ?, password_updated_at = ? WHERE id = ?", (hash_password(new_password), now_iso, user['id']))
+
+            if verif_tok_to_close:
+                cur.execute("UPDATE verification_tokens SET used = 1 WHERE token = ?", (verif_tok_to_close,))
+            if otp_id_to_close:
+                cur.execute("UPDATE otps SET reset_token = NULL, verified = 2 WHERE id = ?", (otp_id_to_close,))
+
+            if revoke_others:
+                cur.execute("DELETE FROM sessions WHERE user_id = ?", (user['id'],))
+
+            # Issue fresh JWT + session token so the current device stays logged in smoothly
+            ip_addr = self.client_address[0] if self.client_address else ''
+            ua = self.headers.get('User-Agent', '')
+            fresh_jwt, fresh_session = issue_auth_tokens(cur, user, ip_addr, ua)
+            conn.commit()
+            conn.close()
+
+            print(f"[AUTH-CHANGE-PWD] Password updated for {user['id']} ({user['role']}) via {verified_via}")
+            self.send_json({
+                "success": True,
+                "message": "Your password has been verified and updated securely in the database.",
+                "verified_via": verified_via,
+                "password_updated_at": now_iso,
+                "token": fresh_jwt,
+                "session_token": fresh_session,
+                "token_type": "Bearer"
+            })
+            return
+
+        # 3a-3. Revoke All Active Sessions (Current User)
+        if path == '/api/auth/revoke-sessions':
+            token = extract_bearer_token(self.headers)
+            user = get_user_by_token(token)
+            if not user:
+                self.send_json({"success": False, "message": "Authentication required."}, 401)
+                return
+            keep_session = (body.get('keep_session_token') or '').strip()
+            conn = get_db_connection()
+            cur = conn.cursor()
+            if keep_session:
+                cur.execute("DELETE FROM sessions WHERE user_id = ? AND token != ?", (user['id'], keep_session))
+            else:
+                cur.execute("DELETE FROM sessions WHERE user_id = ?", (user['id'],))
+            revoked = cur.rowcount
+            conn.commit()
+            conn.close()
+            self.send_json({"success": True, "message": f"Signed out {revoked} session(s) successfully.", "revoked_count": revoked})
+            return
+
+        # 3a-4. Admin-Only Live Email Delivery Test
+        if path == '/api/auth/email-test':
+            token = extract_bearer_token(self.headers)
+            user = get_user_by_token(token)
+            if not user or user['role'] not in ('ADMIN', 'ADMINISTRATOR'):
+                self.send_json({"success": False, "message": "Administrator authentication required."}, 403)
+                return
+            dest = (body.get('email') or user.get('email') or '').strip()
+            if not dest:
+                self.send_json({"success": False, "message": "Destination email is required."}, 400)
+                return
+            test_code = f"{secrets.randbelow(900000) + 100000}"
+            ok, msg = send_real_email_otp(dest, user['name'], test_code)
+            self.send_json({
+                "success": ok,
+                "message": msg if ok else f"Test delivery failed: {msg}",
+                "status": get_email_delivery_status()
+            }, 200 if ok else 503)
+            return
+
+        # 3a-5. Admin-Only Database Backup Restore (Safe Upsert)
+        if path == '/api/admin/db-restore':
+            token = extract_bearer_token(self.headers)
+            user = get_user_by_token(token)
+            if not user or user['role'] not in ('ADMIN', 'ADMINISTRATOR'):
+                self.send_json({"success": False, "message": "Administrator authentication required."}, 403)
+                return
+            backup = body.get('backup') or body
+            tables = backup.get('tables') if isinstance(backup, dict) else None
+            if not isinstance(tables, dict):
+                self.send_json({"success": False, "message": "Invalid backup JSON format."}, 400)
+                return
+            allowed_tables = {'users', 'questions', 'exams', 'marksheets', 'proctor_sessions', 'support_queries'}
+            conn = get_db_connection()
+            cur = conn.cursor()
+            restored = {}
+            for tbl, rows in tables.items():
+                if tbl not in allowed_tables or not isinstance(rows, list) or len(rows) == 0:
+                    continue
+                cur.execute(f"PRAGMA table_info({tbl})")
+                valid_cols = {c[1] for c in cur.fetchall()}
+                count = 0
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    cols = [k for k in row.keys() if k in valid_cols]
+                    if not cols:
+                        continue
+                    placeholders = ", ".join(["?"] * len(cols))
+                    col_sql = ", ".join(cols)
+                    cur.execute(f"INSERT OR REPLACE INTO {tbl} ({col_sql}) VALUES ({placeholders})", [row[c] for c in cols])
+                    count += 1
+                restored[tbl] = count
+            conn.commit()
+            conn.close()
+            self.send_json({"success": True, "message": "Database backup restored successfully.", "restored": restored})
             return
 
         # 3. User Login (PBKDF2 Hash Verification, Auto-Upgrade & Session Issuance)
@@ -1729,8 +2318,9 @@ class CredGenApiServer(http.server.SimpleHTTPRequestHandler):
                 conn.commit()
                 print(f"[AUTH-UPGRADE] Transparently upgraded password to PBKDF2 hash for user: {u['id']}")
 
-            # Create session token
+            # Create session token (hex, stored in DB for revocation) + JWT access token
             session_token = generate_session_token()
+            jwt_token = generate_jwt(u["id"], u["role"], u["name"], u.get("email", ""))
             ip_addr = self.client_address[0] if self.client_address else ''
             ua = self.headers.get('User-Agent', '')
             cur.execute("""
@@ -1741,31 +2331,38 @@ class CredGenApiServer(http.server.SimpleHTTPRequestHandler):
             conn.close()
 
             del u["password"]
-            print(f"[AUTH-LOGIN] Session authenticated for {u['name']} ({u['role']}) [Token: {session_token[:8]}...]")
+            print(f"[AUTH-LOGIN] JWT+Session authenticated for {u['name']} ({u['role']}) [Session: {session_token[:8]}...]")
             self.send_json({
                 "success": True,
                 "message": f"Welcome back, {u['name']}.",
-                "token": session_token,
+                "token": jwt_token,         # JWT Bearer token (used by frontend for /api/auth/me)
+                "session_token": session_token,  # Legacy session token (for revocation at logout)
+                "token_type": "Bearer",
                 "user": u
             })
             return
 
-        # 3b. User Logout (Session Revocation)
+        # 3b. User Logout (Session Revocation — handles both JWT & refresh session token)
         if path == '/api/auth/logout':
             auth_header = self.headers.get('Authorization', '')
-            session_token = self.headers.get('x-session-token', '')
+            token_in = self.headers.get('x-session-token', '').strip()
             if auth_header.startswith('Bearer '):
-                session_token = auth_header.split(' ', 1)[1].strip()
-            elif body and body.get('token'):
-                session_token = body.get('token')
+                token_in = auth_header.split(' ', 1)[1].strip()
+            body_session = (body.get('session_token') or body.get('refresh_token') or body.get('token') or '').strip() if body else ''
 
-            if session_token:
-                conn = get_db_connection()
-                cur = conn.cursor()
-                cur.execute("DELETE FROM sessions WHERE token = ?", (session_token,))
-                conn.commit()
-                conn.close()
-                print(f"[AUTH-LOGOUT] Revoked session: {session_token[:8]}...")
+            conn = get_db_connection()
+            cur = conn.cursor()
+            if body_session:
+                cur.execute("DELETE FROM sessions WHERE token = ?", (body_session,))
+            if token_in:
+                jwt_p = verify_jwt(token_in)
+                if not jwt_p:
+                    cur.execute("DELETE FROM sessions WHERE token = ?", (token_in,))
+                elif not body_session:
+                    # Only JWT was sent; revoke the user's most recent session or skip silently
+                    cur.execute("DELETE FROM sessions WHERE user_id = ? AND token = (SELECT token FROM sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1)", (jwt_p['sub'], jwt_p['sub']))
+            conn.commit()
+            conn.close()
 
             self.send_json({"success": True, "message": "Signed out safely."})
             return
@@ -1814,28 +2411,14 @@ class CredGenApiServer(http.server.SimpleHTTPRequestHandler):
                 sent_ok, provider_msg = send_real_email_otp(ident, target_name, raw_otp)
 
             if not sent_ok:
-                cur.execute("UPDATE otps SET verified = 2 WHERE identifier = ? AND purpose = ?", (ident, purpose))
-                cur.execute("""
-                INSERT INTO otps (identifier, otp_hash, otp_code, purpose, attempts, verified, expires_at)
-                VALUES (?, ?, '', ?, 0, 0, datetime('now', '+10 minutes'))
-                """, (ident, secure_hash, purpose))
-                conn.commit()
                 conn.close()
-
-                print("=" * 65)
-                print(f"[REGISTRATION-OTP] Verification code for {ident}: {raw_otp}")
-                print(f"[REGISTRATION-OTP] Notice: Outbound SMTP was unreachable ({provider_msg}).")
-                print("=" * 65)
-
+                print(f"[REGISTRATION-OTP-FAILED] Delivery failed for {masked_target}: {provider_msg}")
                 self.send_json({
-                    "success": True,
-                    "message": f"Verification code generated. (Notice: Render Free Tier blocks outbound SMTP; code: {raw_otp} — logged to Render logs).",
+                    "success": False,
+                    "message": f"Unable to dispatch verification code ({provider_msg}). Email delivery requires BREVO_API_KEY, RESEND_API_KEY, or GMAIL_WEBHOOK_URL in Render environment variables.",
                     "target": masked_target,
-                    "emergency_otp": raw_otp,
-                    "expires_in": 600,
-                    "smtp_blocked": True,
-                    "provider_error": provider_msg
-                })
+                    "provider_configured": False
+                }, 503)
                 return
 
             cur.execute("UPDATE otps SET verified = 2 WHERE identifier = ? AND purpose = ?", (ident, purpose))
@@ -2072,10 +2655,17 @@ class CredGenApiServer(http.server.SimpleHTTPRequestHandler):
                 return
 
             if roll_no:
-                cur.execute("SELECT id FROM users WHERE roll_no = ?", (roll_no,))
+                cur.execute("SELECT id FROM users WHERE LOWER(TRIM(COALESCE(roll_no, ''))) = ?", (roll_no.lower(),))
                 if cur.fetchone():
                     conn.close()
                     self.send_json({"success": False, "message": f"An account with Roll Number '{roll_no}' already exists."}, 409)
+                    return
+
+            if faculty_id:
+                cur.execute("SELECT id FROM users WHERE LOWER(TRIM(COALESCE(faculty_id, ''))) = ?", (faculty_id.lower(),))
+                if cur.fetchone():
+                    conn.close()
+                    self.send_json({"success": False, "message": f"An account with Faculty ID '{faculty_id}' already exists."}, 409)
                     return
 
             user_id = f"usr_{role.lower()}_{int(time.time())}_{secrets.randbelow(900) + 100}"
@@ -2100,25 +2690,23 @@ class CredGenApiServer(http.server.SimpleHTTPRequestHandler):
                 role_key = 'STUDENT'
                 success_msg = f"Student account registered successfully. Welcome to CredGen, {name}."
 
+            now_iso = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')
             cur.execute("""
-            INSERT INTO users (id, name, email, phone, password, role, department, institution, designation, roll_no, faculty_id, avatar, status, email_verified, phone_verified)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, 1, 1)
-            """, (user_id, name, email, phone, hashed_pwd, role_key, department, institution, designation, roll_no, faculty_id, initial_status))
+            INSERT INTO users (id, name, email, phone, password, role, department, institution, designation, roll_no, faculty_id, avatar, status, email_verified, phone_verified, password_updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, 1, 1, ?)
+            """, (user_id, name, email, phone, hashed_pwd, role_key, department, institution, designation, roll_no, faculty_id, initial_status, now_iso))
             conn.commit()
 
-            cur.execute("SELECT id, name, email, phone, role, department, institution, designation, roll_no, faculty_id, avatar, status, created_at FROM users WHERE id = ?", (user_id,))
+            cur.execute("SELECT id, name, email, phone, role, department, institution, designation, roll_no, faculty_id, avatar, status, email_verified, phone_verified, password_updated_at, created_at FROM users WHERE id = ?", (user_id,))
             new_user = dict(cur.fetchone())
 
-            # Issue session token ONLY for active accounts (Students)
+            # Issue JWT + refresh session token ONLY for active accounts (Students)
+            jwt_token = None
             session_token = None
             if initial_status == 'ACTIVE':
-                session_token = generate_session_token()
                 ip_addr = self.client_address[0] if self.client_address else ''
                 ua = self.headers.get('User-Agent', '')
-                cur.execute("""
-                INSERT INTO sessions (token, user_id, expires_at, ip_address, user_agent)
-                VALUES (?, ?, datetime('now', '+7 days'), ?, ?)
-                """, (session_token, user_id, ip_addr, ua))
+                jwt_token, session_token = issue_auth_tokens(cur, new_user, ip_addr, ua)
                 conn.commit()
 
             conn.close()
@@ -2127,7 +2715,9 @@ class CredGenApiServer(http.server.SimpleHTTPRequestHandler):
             self.send_json({
                 "success": True,
                 "message": success_msg,
-                "token": session_token,
+                "token": jwt_token,
+                "session_token": session_token,
+                "token_type": "Bearer" if jwt_token else None,
                 "user": new_user,
                 "pending": (initial_status == 'PENDING')
             }, 201)

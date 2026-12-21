@@ -9,3 +9,12 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
+      # Recommended production environment variables (configure values in Render Dashboard -> Environment):
+      # JWT_SECRET: strong random secret for signing JWT access tokens (generateValue: true)
+      # BREVO_API_KEY: free HTTPS email API key from brevo.com (bypasses Render SMTP block on ports 587/465)
+      # BREVO_SENDER_EMAIL: verified sender email in Brevo (e.g. vr5655881@gmail.com)
+      # OR RESEND_API_KEY: free HTTPS email API key from resend.com
+      # OR GMAIL_WEBHOOK_URL: deployed Google Apps Script Web App URL (access: Anyone)
+      # DATA_DIR: /data (if you attach a Render Persistent Disk mounted at /data to persist credgen.db across restarts)
+      - key: JWT_SECRET
+        generateValue: true
