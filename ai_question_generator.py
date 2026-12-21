@@ -321,9 +321,17 @@ def parse_ai_json_response(raw_text):
         return {"questions": parsed}
     return parsed
 
-def call_gemini_api(api_key, system_prompt, user_prompt, model="gemini-2.5-flash", timeout=25):
-    """Invoke Google Gemini API with native JSON schema formatting."""
+def call_gemini_api(api_key, system_prompt, user_prompt, model="gemini-2.5-flash", timeout=35):
+    """Invoke Google Gemini API with native JSON schema formatting and fast non-thinking mode."""
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    gen_config = {
+        "responseMimeType": "application/json",
+        "temperature": 0.3
+    }
+    # Gemini 2.5 models enable thinking tokens by default, which can take 20-40s and time out on free tier.
+    # Setting thinkingBudget=0 makes structured JSON generation return in ~1-3 seconds.
+    if model.startswith("gemini-2.5") or model == "gemini-flash-latest":
+        gen_config["thinkingConfig"] = {"thinkingBudget": 0}
     payload = {
         "contents": [
             {
@@ -331,10 +339,7 @@ def call_gemini_api(api_key, system_prompt, user_prompt, model="gemini-2.5-flash
                 "parts": [{"text": f"{system_prompt}\n\nTask:\n{user_prompt}"}]
             }
         ],
-        "generationConfig": {
-            "response_mime_type": "application/json",
-            "temperature": 0.3
-        }
+        "generationConfig": gen_config
     }
     req = urllib.request.Request(
         url,
@@ -343,7 +348,9 @@ def call_gemini_api(api_key, system_prompt, user_prompt, model="gemini-2.5-flash
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode('utf-8'))
-        text = data['candidates'][0]['content']['parts'][0]['text']
+        parts = data['candidates'][0]['content']['parts']
+        # Skip any thought parts if present and pick the final JSON text part
+        text = next((p['text'] for p in reversed(parts) if p.get('text') and not p.get('thought')), parts[-1]['text'])
         return parse_ai_json_response(text)
 
 def call_openai_compatible_api(api_key, system_prompt, user_prompt, model="gpt-4o-mini", base_url="https://api.openai.com/v1", timeout=25, extra_headers=None):
@@ -449,34 +456,36 @@ def generate_real_ai_assessment_items(course_id, course_name, topic, difficulty,
     raw_questions = None
     engine_used = None
 
-    # Priority 1: Google Gemini (try current non-deprecated models; continue on 404/429/503)
+    # Priority 1: Google Gemini (fast current models first; record every model error clearly)
     if keys.get('gemini'):
         env_gem_model = (os.environ.get('GEMINI_MODEL') or '').strip()
         gem_models = []
         if env_gem_model:
             gem_models.append(env_gem_model)
-        for m in ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"):
+        for m in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-flash-latest"):
             if m not in gem_models:
                 gem_models.append(m)
+        gem_errors = []
         for model in gem_models:
             try:
-                gem_res = call_gemini_api(keys['gemini'], system_prompt, user_prompt, model=model)
+                gem_res = call_gemini_api(keys['gemini'], system_prompt, user_prompt, model=model, timeout=30)
                 if isinstance(gem_res, dict) and gem_res.get('questions'):
                     raw_questions = gem_res['questions']
                     engine_used = f"Google Gemini ({model})"
                     break
-                provider_errors['gemini'] = f"{model}: empty questions payload"
+                gem_errors.append(f"{model}: empty questions payload")
             except urllib.error.HTTPError as e:
                 err_body = e.read().decode('utf-8', errors='ignore')
-                provider_errors['gemini'] = f"HTTP {e.code} ({model}): {err_body[:180]}"
+                gem_errors.append(f"{model} HTTP {e.code}: {err_body[:140]}")
                 # Only abort immediately on hard invalid-key auth errors
                 if e.code in (400, 401, 403) and ("API_KEY_INVALID" in err_body or "API key not valid" in err_body or e.code in (401, 403)):
                     break
-                # On 404 (retired model), 429 (model rate limit), or 503 (busy), try next Gemini model
                 continue
             except Exception as e:
-                provider_errors['gemini'] = f"{model}: {str(e)[:150]}"
+                gem_errors.append(f"{model}: {str(e)[:120]}")
                 continue
+        if not raw_questions and gem_errors:
+            provider_errors['gemini'] = " | ".join(gem_errors)
 
     # Priority 2: Groq (free tier, ultra-fast)
     if not raw_questions and keys.get('groq'):
